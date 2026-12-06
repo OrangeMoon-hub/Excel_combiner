@@ -511,6 +511,37 @@ class DuplicateColumnTests(FileTestCase):
 
 
 class SplitGroupingTests(FileTestCase):
+    def test_gui_split_finishes_with_strict_gbk_stdout(self):
+        source = Path(self.workbook('source.xlsx', {
+            '数据': [['组别', '编号'], ['甲🧪', '001']],
+        }))
+        original = source.read_bytes()
+        output = self.folder / '拆分输出' / '甲🧪.xlsx'
+        encoded = io.BytesIO()
+        with io.TextIOWrapper(encoded, encoding='gbk', errors='strict') as stdout:
+            with redirect_stdout(stdout), patch.object(split.os, 'getcwd', return_value=str(self.folder)), \
+                    patch.object(split.tk, 'Tk') as root, \
+                    patch.object(split, '_select_file_dialog', return_value=source.name), \
+                    patch.object(split, '_configure_split_dialog',
+                                 return_value=({'数据': '组别'}, False, {})), \
+                    patch.object(split.messagebox, 'showinfo') as completed, \
+                    patch.object(split.messagebox, 'showerror') as failed:
+                root.return_value.winfo_screenwidth.return_value = 800
+                root.return_value.winfo_screenheight.return_value = 600
+                split.main()
+            stdout.flush()
+            console = encoded.getvalue().decode('gbk')
+            self.assertIn('共生成 1 个文件', console)
+            self.assertIn(r'\u2705', console)
+        completed.assert_called_once()
+        self.assertEqual(completed.call_args[0][0], '拆分完成')
+        failed.assert_not_called()
+        root.return_value.destroy.assert_called_once()
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(self.read_workbook(output)['数据']['A2'].value, '001')
+        log_text = (self.folder / '拆分日志.txt').read_text(encoding='utf-8')
+        self.assertIn('✅ 甲🧪.xlsx', log_text)
+
     def test_run_split_preserves_cell_formats_table_chart_and_freeze_panes(self):
         source = Path(self.workbook('styled-source.xlsx', {
             '人员': [

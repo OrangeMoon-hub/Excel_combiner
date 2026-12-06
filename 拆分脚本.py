@@ -232,8 +232,13 @@ _log_lines = []
 def log(msg):
     ts = time.strftime('%H:%M:%S')
     line = f'[{ts}] {msg}'
-    print(line, flush=True)
     _log_lines.append(line)
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError as exc:
+        # Keep the original Unicode in the UTF-8 file log and escape only the console copy.
+        printable = line.encode(exc.encoding, errors='backslashreplace').decode(exc.encoding)
+        print(printable, flush=True)
 
 def write_log(filepath):
     with open(filepath, 'w', encoding='utf-8') as f:
