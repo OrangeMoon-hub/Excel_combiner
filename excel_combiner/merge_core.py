@@ -56,7 +56,40 @@ def read_csv(filepath):
     return {'Sheet1': rows} if rows else {}
 
 
-def read_xlsx(filepath, logger=None):
+def _template_data_width(worksheet):
+    """Find a formula-led right-hand section after a fully empty column."""
+    header = next(worksheet.iter_rows(max_row=1), ())
+    last_named_column = max(
+        (column for column, cell in enumerate(header, 1)
+         if cell.value not in (None, '') and cell.data_type != 'f'),
+        default=0,
+    )
+    last_header_formula = max(
+        (column for column, cell in enumerate(header, 1) if cell.data_type == 'f'),
+        default=0,
+    )
+    if not last_named_column or last_header_formula <= last_named_column + 1:
+        return None
+
+    # A blank heading alone can occur inside the data area. A literal heading
+    # to its right, old data under it, or formulas only below row 1 are not
+    # enough to infer a separate auxiliary section.
+    first_candidate = last_named_column + 1
+    empty_columns = {column for column in range(first_candidate, last_header_formula)
+                     if header[column - 1].value in (None, '')}
+    if not empty_columns:
+        return None
+    for row in worksheet.iter_rows(min_row=2, min_col=first_candidate,
+                                   max_col=last_header_formula - 1, values_only=True):
+        for column, value in enumerate(row, first_candidate):
+            if value not in (None, ''):
+                empty_columns.discard(column)
+        if not empty_columns:
+            return None
+    return min(empty_columns) - 1
+
+
+def read_xlsx(filepath, logger=None, *, template=False):
     """Read formulas as their last calculated values for position-safe merge."""
     formula_wb = openpyxl.load_workbook(filepath, data_only=False, read_only=True)
     value_wb = openpyxl.load_workbook(filepath, data_only=True, read_only=True)
@@ -66,8 +99,10 @@ def read_xlsx(filepath, logger=None):
         missing_cache = 0
         for worksheet in formula_wb.worksheets:
             value_ws = value_wb[worksheet.title]
+            data_width = _template_data_width(worksheet) if template else None
             rows = []
-            for row_number, row in enumerate(worksheet.iter_rows(values_only=True), 1):
+            for row_number, row in enumerate(
+                    worksheet.iter_rows(max_col=data_width, values_only=True), 1):
                 values = []
                 for column_number, value in enumerate(row, 1):
                     formula_cell = worksheet.cell(row=row_number, column=column_number)
@@ -103,7 +138,10 @@ def read_table(filepath, logger=None):
 
 
 def read_big_table(filepath, add_source_column=False, logger=None):
-    sheets = read_table(filepath, logger)
+    if str(filepath).lower().endswith('.csv'):
+        sheets = read_csv(filepath)
+    else:
+        sheets = read_xlsx(filepath, logger, template=True)
     if not sheets:
         raise InputError('模板没有任何 Sheet')
     for sheet_name, data in sheets.items():

@@ -311,6 +311,65 @@ class TemplateWritingTests(FileTestCase):
         self.assertEqual(wb['人员']['B2'].value, 2)
         self.assertNotEqual(wb['人员']['B2'].data_type, 'f')
 
+    def test_gui_wrappers_preserve_separated_auxiliary_column_with_source_label(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['ID', 'Amount', None, '=SUM(B2:C9)'],
+                [None, None, None, 17],
+                [None, None, None, '=SUM(B2:C2)*2'],
+            ],
+        })
+        self.set_formula_cache(template, 'D1', 0)
+        source = self.workbook('source.xlsx', {
+            'Data': [['Amount', 'ID'], ['=2+3', 'new']],
+        })
+        self.set_formula_cache(source, 'A2', 5)
+        merge._add_source_column = True
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        sheet = result['Data']
+        self.assertEqual(tuple(cell.value for cell in sheet[1]),
+                         ('表名', 'ID', 'Amount', '=SUM(B2:C9)'))
+        self.assertEqual(tuple(cell.value for cell in sheet[2]), ('source', 'new', 5, 17))
+        self.assertEqual(sheet['C2'].data_type, 'n')
+        self.assertEqual(sheet['D3'].value, '=SUM(B2:C2)*2')
+
+    def test_template_blank_header_columns_keep_their_existing_positions(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['ID', None, 'Amount', None, None, '=SUM(C2:C9)'],
+                ['old-1', None, 10, 'old unnamed value'],
+                ['old-2', None, 20, 'old unnamed tail'],
+            ],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        sheet = result['Data']
+        self.assertEqual(sheet['C1'].value, 'Amount')
+        self.assertEqual(sheet['A2'].value, 'new')
+        self.assertEqual(sheet['C2'].value, 5)
+        self.assertIsNone(sheet['B2'].value)
+        self.assertIsNone(sheet['D2'].value)
+        self.assertIsNone(sheet['D3'].value)
+        self.assertEqual(sheet['F1'].value, '=SUM(C2:C9)')
+
+    def test_template_with_only_body_formulas_keeps_legacy_data_width(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['ID', 'Amount'],
+                ['old-1', 10, None, '=B2*2'],
+                ['old-2', None, None, 17],
+            ],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        sheet = result['Data']
+        self.assertEqual(tuple(cell.value for cell in sheet[2][:2]), ('new', 5))
+        self.assertIsNone(sheet['D2'].value)
+        self.assertIsNone(sheet['D3'].value)
+
     def test_shorter_update_clears_old_tail_without_changing_source_or_styles(self):
         template = self.workbook('template.xlsx', {
             '人员': [['姓名', '状态'], ['张三', '旧'], ['李四', '旧'], ['王五', '旧']],

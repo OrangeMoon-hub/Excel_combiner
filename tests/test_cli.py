@@ -82,6 +82,35 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual(list(workbook['人员'].values), [('姓名', '金额'), ('张三', 100)])
         self.assertIn(str(output), completed.stdout)
 
+    def test_merge_preserves_separated_template_formulas_and_clears_old_records(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['ID', 'Amount', None, '=SUM(B2:B9)'],
+                ['old-1', 10],
+                ['old-2', 20, None, '=B2*2'],
+                [None, None, None, 17],
+                ['old-3', 30],
+            ],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+        output = self.folder / 'merged.xlsx'
+        original = template.read_bytes()
+
+        completed = self.run_cli('merge', '--template', template, '--input', source,
+                                 '--output', output, '--sheet-map', 'Data=Data')
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        workbook = openpyxl.load_workbook(output, data_only=False)
+        self.addCleanup(workbook.close)
+        sheet = workbook['Data']
+        self.assertEqual(tuple(cell.value for cell in sheet[2]), ('new', 5, None, None))
+        self.assertEqual((sheet['D1'].value, sheet['D1'].data_type), ('=SUM(B2:B9)', 'f'))
+        self.assertEqual((sheet['D3'].value, sheet['D3'].data_type), ('=B2*2', 'f'))
+        self.assertEqual((sheet['D4'].value, sheet['D4'].data_type), (17, 'n'))
+        self.assertEqual([sheet.cell(row, col).value for row in (3, 4, 5) for col in (1, 2)],
+                         [None] * 6)
+        self.assertEqual(template.read_bytes(), original)
+
     def test_merge_refuses_to_overwrite_existing_output(self):
         template = self.workbook('template.xlsx', {'人员': [['姓名']]})
         source = self.workbook('source.xlsx', {'人员': [['姓名'], ['新数据']]})
