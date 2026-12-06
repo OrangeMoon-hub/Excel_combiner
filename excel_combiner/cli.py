@@ -82,6 +82,10 @@ def build_parser():
     split.add_argument('--rename-sheet', action='store_true', help='把输出 Sheet 改为分组值')
     split.add_argument('--row-layout', type=Path, metavar='JSON路径',
                        help='按 Sheet 提供 header_row、data_start_row；缺省为第 1、2 行')
+    split.add_argument('--retain-sheet', action='append', default=[], metavar='Sheet',
+                       help='原样保留依赖 Sheet 到每个结果；可重复指定')
+    split.add_argument('--cross-sheet-values', action='store_true',
+                       help='明确授权跨 Sheet 公式取上次保存的结果成为固定值，可能是旧值')
     return parser
 
 
@@ -105,6 +109,8 @@ def main(arguments=None):
             sheet_configs=dict(args.sheet),
             rename_sheet=args.rename_sheet,
             row_layouts=_read_split_row_layout(args.row_layout),
+            retained_sheets=tuple(args.retain_sheet),
+            cross_sheet_values=args.cross_sheet_values,
         ), logger=print)
         print('拆分完成: %d 个文件，输出目录: %s' %
               (len(result.output_files), args.output_dir))

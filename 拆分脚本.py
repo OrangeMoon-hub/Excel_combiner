@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-大表拆分工具 v1.7.2 — 按指定列值将大表拆分为多个小表。
+大表拆分工具 v1.7.3 — 按指定列值将大表拆分为多个小表。
 每个 Sheet 独立选择拆分依据列，输出文件名=列值，Sheet名=原始Sheet名。
 使用 openpyxl 生成有效工作簿并调整拆分后的公式引用。独立运行，不依赖合并脚本。
 """
@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from collections import Counter, OrderedDict
 
-APP_VERSION = '1.7.2'
+APP_VERSION = '1.7.3'
 
 try:
     import openpyxl
@@ -362,7 +362,7 @@ def _entry_row_number(text):
 
 
 class _SplitSheetForm:
-    def __init__(self, parent, filepath, sheet_name, rows, saved, on_toggle):
+    def __init__(self, parent, filepath, sheet_name, rows, saved, on_toggle, can_retain=False):
         self.filepath = filepath
         self.sheet_name = sheet_name
         self.rows = rows
@@ -375,6 +375,9 @@ class _SplitSheetForm:
             default = None
         self.checked = tk.BooleanVar(
             value=saved.get('checked', default is not None and default.first_record_row is not None))
+        self.retained = tk.BooleanVar(value=can_retain and saved.get('retained', False))
+        if self.retained.get():
+            self.checked.set(False)
         self.header = tk.StringVar(value=saved.get('header', '1'))
         self.start = tk.StringVar(value=saved.get('start', '2'))
         self.column = tk.StringVar(value=saved.get('column', ''))
@@ -384,8 +387,22 @@ class _SplitSheetForm:
 
         fields = tk.Frame(self.frame)
         fields.pack(fill=tk.X)
+
+        def toggle_split():
+            if self.checked.get():
+                self.retained.set(False)
+            on_toggle()
+
+        def toggle_retained():
+            if self.retained.get():
+                self.checked.set(False)
+            on_toggle()
+
         tk.Checkbutton(fields, text='参与拆分', variable=self.checked,
-                       command=on_toggle).pack(side=tk.LEFT)
+                       command=toggle_split).pack(side=tk.LEFT)
+        if can_retain:
+            tk.Checkbutton(fields, text='原样保留', variable=self.retained,
+                           command=toggle_retained).pack(side=tk.LEFT)
         tk.Label(fields, text='表头行').pack(side=tk.LEFT, padx=4)
         self.header_entry = tk.Entry(fields, width=6, textvariable=self.header)
         self.header_entry.pack(side=tk.LEFT)
@@ -417,7 +434,8 @@ class _SplitSheetForm:
 
     def save(self):
         return dict(checked=self.checked.get(), header=self.header.get(), start=self.start.get(),
-                    column=self.column.get(), follows_header=self.follows_header)
+                    column=self.column.get(), follows_header=self.follows_header,
+                    retained=self.retained.get())
 
     def _header_changed(self, *_):
         if self.follows_header:
@@ -448,6 +466,10 @@ class _SplitSheetForm:
         enabled = self.checked.get()
         for widget in (self.header_entry, self.start_entry, self.follow_button):
             widget.configure(state=tk.NORMAL if enabled else tk.DISABLED)
+        if self.retained.get():
+            self.dropdown.configure(state=tk.DISABLED)
+            self.preview.configure(text='整张工作表将原样带入每个结果，无需选择拆分列。', fg='#444')
+            return
         try:
             preview = _split_core.inspect_split_sheet(
                 self.filepath, self.sheet_name, self.rows, self.layout())
@@ -503,6 +525,9 @@ def _configure_split_dialog(filepath, output_dir, draft):
         messagebox.showerror('读取失败', '文件没有任何可读的 Sheet。')
         return None
 
+    dependencies = _split_core.index_split_dependencies(sheets)
+    can_retain = {target for references in dependencies.values()
+                  for _, _, targets in references for target in targets}
     result = {'value': None}
     dlg = tk.Toplevel(_root)
     dlg.title('Sheet 拆分配置')
@@ -532,6 +557,75 @@ def _configure_split_dialog(filepath, output_dir, draft):
     tk.Label(dlg, text='输出目录：%s' % output_dir, wraplength=610, justify=tk.LEFT
              ).pack(padx=14, anchor=tk.W)
     forms = {}
+    cross_values = tk.BooleanVar(value=draft.get('cross_values', False))
+    formula_panel = tk.LabelFrame(dlg, text='跨 Sheet 公式')
+    formula_text = tk.Label(formula_panel, anchor=tk.W, justify=tk.LEFT, wraplength=590)
+    formula_text.pack(fill=tk.X, padx=7, pady=3)
+    choices = tk.Frame(formula_panel)
+    choices.pack(anchor=tk.W)
+
+    def retained_names():
+        return tuple(name for name, form in forms.items() if form.retained.get())
+
+    def refresh_dependencies():
+        retained = set(retained_names())
+        lines = []
+        missing = False
+        for name, references in dependencies.items():
+            form = forms[name]
+            if name in retained:
+                targets = tuple(dict.fromkeys(target for _, _, names in references
+                                               for target in names))
+            elif form.checked.get():
+                try:
+                    preview = form.selection()
+                except InputError:
+                    continue
+                targets = _split_core.split_dependency_targets(form.rows, preview, references)
+            else:
+                continue
+            if not targets:
+                continue
+            lines.append('「%s」引用「%s」。' % (name, '」「'.join(targets)))
+            absent = [target for target in targets if target not in retained]
+            if absent and (not cross_values.get() or name in retained):
+                missing = True
+                available = [target for target in absent if target in forms]
+                unavailable = [target for target in absent if target not in forms]
+                if available:
+                    lines.append('请勾选「%s」的「原样保留」。依赖表需保持原行列，不能同时拆分。'
+                                 % '」「'.join(available))
+                if unavailable:
+                    lines.append('文件缺少「%s」，无法保留该引用。' % '」「'.join(unavailable))
+        if lines:
+            lines.append('按值拆分会使用来源上次保存的结果，成为固定值且不会联动，可能取到旧值。')
+            if cross_values.get():
+                lines.append('不需要带入的依赖 Sheet 可以取消勾选。')
+            formula_text.configure(text='\n'.join(lines), fg='#a12525' if missing else '#444')
+            if not formula_panel.winfo_manager():
+                formula_panel.pack(fill=tk.X, padx=14, pady=4, before=buttons)
+        else:
+            formula_panel.pack_forget()
+        return missing
+
+    pending_refresh = None
+
+    def schedule_dependency_refresh(*_):
+        nonlocal pending_refresh
+        if pending_refresh is not None:
+            return
+
+        def update():
+            nonlocal pending_refresh
+            pending_refresh = None
+            refresh_dependencies()
+
+        pending_refresh = dlg.after_idle(update)
+
+    tk.Radiobutton(choices, text='保留公式', variable=cross_values, value=False,
+                   command=refresh_dependencies).pack(side=tk.LEFT, padx=5)
+    tk.Radiobutton(choices, text='按值拆分', variable=cross_values, value=True,
+                   command=refresh_dependencies).pack(side=tk.LEFT, padx=5)
 
     def refresh_checked():
         for form in forms.values():
@@ -540,14 +634,22 @@ def _configure_split_dialog(filepath, output_dir, draft):
         if not single:
             rename.set(False)
         rename_check.configure(state=tk.NORMAL if single else tk.DISABLED)
+        refresh_dependencies()
 
     for name, rows in sheets.items():
-        forms[name] = _SplitSheetForm(
-            inner, filepath, name, rows, draft.get('sheets', {}).get(name), refresh_checked)
-    refresh_checked()
+        form = _SplitSheetForm(inner, filepath, name, rows, draft.get('sheets', {}).get(name),
+                               refresh_checked, can_retain=name in can_retain)
+        forms[name] = form
+        if dependencies:
+            for field in (form.header, form.start, form.column):
+                field.trace_add('write', schedule_dependency_refresh)
+
+    def save_draft():
+        draft.update(sheets={name: form.save() for name, form in forms.items()},
+                     rename=rename.get(), cross_values=cross_values.get())
 
     def go_back():
-        draft.update(sheets={name: form.save() for name, form in forms.items()}, rename=rename.get())
+        save_draft()
         result['value'] = '__BACK__'
         dlg.destroy()
 
@@ -567,8 +669,10 @@ def _configure_split_dialog(filepath, output_dir, draft):
         if not configs:
             messagebox.showwarning('请选择 Sheet', '请至少勾选一个 Sheet 进行拆分。', parent=dlg)
             return
-        draft.update(sheets={name: form.save() for name, form in forms.items()}, rename=rename.get())
-        result['value'] = (configs, rename.get(), layouts)
+        if refresh_dependencies():
+            return
+        save_draft()
+        result['value'] = (configs, rename.get(), layouts, retained_names(), cross_values.get())
         dlg.destroy()
 
     buttons = tk.Frame(dlg)
@@ -576,6 +680,7 @@ def _configure_split_dialog(filepath, output_dir, draft):
     tk.Button(buttons, text='← 上一步', command=go_back).pack(side=tk.LEFT, padx=5)
     tk.Button(buttons, text='取消', command=dlg.destroy).pack(side=tk.LEFT, padx=5)
     tk.Button(buttons, text='开始拆分', command=start_split).pack(side=tk.LEFT, padx=5)
+    refresh_checked()
     dlg.wait_window()
     return result['value']
 
@@ -811,7 +916,7 @@ def main():
             break
         log('用户返回上一步')
 
-    sheet_configs, rename_sheet, row_layouts = dialog_result
+    sheet_configs, rename_sheet, row_layouts, retained_sheets, cross_sheet_values = dialog_result
     log(f'拆分配置: {sheet_configs}, 重命名Sheet: {rename_sheet}')
     log(f'输出目录: {output_dir.name}/')
 
@@ -823,6 +928,8 @@ def main():
             sheet_configs=dict(sheet_configs),
             rename_sheet=rename_sheet,
             row_layouts=row_layouts,
+            retained_sheets=retained_sheets,
+            cross_sheet_values=cross_sheet_values,
         ), logger=log)
     except Exception as exc:
         messagebox.showerror('拆分失败', str(exc))

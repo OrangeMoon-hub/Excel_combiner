@@ -35,6 +35,8 @@ class SplitRequest:
     sheet_configs: Dict[str, str]
     rename_sheet: bool = False
     row_layouts: Dict[str, RowLayout] = field(default_factory=dict)
+    retained_sheets: Sequence[str] = ()
+    cross_sheet_values: bool = False
 
 
 @dataclass

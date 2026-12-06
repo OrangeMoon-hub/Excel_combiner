@@ -1,9 +1,15 @@
-# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.2
+# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.3
 
 [![AI Vibe-Coding](https://img.shields.io/badge/AI_Vibe--Coding-🤖-purple)](https://github.com/OrangeMoon-hub/Excel_combiner)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Data integrity tests](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml/badge.svg)](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml)
+
+## 1.7.3 拆分遇到跨 Sheet 公式（本地候选）
+
+- 拆分配置会列出参与明细引用的依赖 Sheet。要保留公式，可对依赖表勾选「原样保留」，整张带入各组输出。
+- 明确选择「按值拆分」时，仅将明细中的直接跨 Sheet 公式替换为来源上次保存的结果，可能是旧值，之后不会联动。缺缓存时停止。
+- CLI 可重复指定 `--retain-sheet <Sheet>`，或用 `--cross-sheet-values` 明确授权转值。默认保留公式，依赖关系无法保证时退出并提示。详细边界见 [v1.7.3 PRD](docs/prd/v1.7.3.md)。
 
 ## 1.7.2 从指定行拆分（本地候选）
 

@@ -39,6 +39,7 @@ class FormulaCell:
     sheet_name: str
     cached_value: object = None
     removed_column: int = None
+    cached_type: Optional[str] = None
 
 
 class SplitGroup(dict):
@@ -64,16 +65,17 @@ def read_xlsx(filepath):
         for worksheet in formula_wb.worksheets:
             value_ws = value_wb[worksheet.title]
             sheet_data = []
-            for cells, cached in zip(worksheet.iter_rows(), value_ws.iter_rows(values_only=True)):
+            for cells, cached in zip(worksheet.iter_rows(), value_ws.iter_rows()):
                 row_values = []
-                for cell, cached_value in zip(cells, cached):
+                for cell, cached_cell in zip(cells, cached):
                     value = cell.value
                     if cell.data_type == 'f':
                         value = FormulaCell(
                             formula=value if str(value).startswith('=') else '=' + str(value),
                             origin=cell.coordinate,
                             sheet_name=worksheet.title,
-                            cached_value=cached_value,
+                            cached_value=cached_cell.value,
+                            cached_type=cached_cell.data_type,
                         )
                     elif value is None:
                         value = ''
@@ -328,8 +330,8 @@ def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None, *, ro
         group = SplitGroup(value)
         for sheet_name, preview in plans.items():
             records = sheet_groups[sheet_name].get(value, [])
-            group.sheet_plans[sheet_name] = (preview, records)
             source_rows = all_sheets[sheet_name]
+            group.sheet_plans[sheet_name] = (preview, records, source_rows)
             retained = list(range(1, preview.data_start_row)) + records
             # The flat row representation is used by CSV and the legacy adapter.
             group[sheet_name] = [
@@ -360,6 +362,71 @@ def _formula_reference_parts(reference, current_sheet):
     if not all(parsed):
         return None
     return sheet_name, explicit_sheet, parsed
+
+
+def _static_reference_sheet(reference, current_sheet):
+    """Recognize direct worksheet addresses, including whole-column/row ranges."""
+    name, separator, address = reference.rpartition('!')
+    sheet = _unquote_sheet_name(name) if separator else current_sheet
+    if not sheet or any(character in sheet for character in '[]:'):
+        return None
+    if ':' not in address and not _A1_CELL_RE.fullmatch(address):
+        return None
+    try:
+        min_col, min_row, max_col, max_row = range_boundaries(address)
+    except ValueError:
+        return None
+    if ((min_col is None and min_row is None)
+            or (max_col is not None and not 1 <= min_col <= max_col <= 16384)
+            or (max_row is not None and not 1 <= min_row <= max_row <= 1048576)):
+        return None
+    return sheet
+
+
+def _is_range_token(token):
+    return token.type == 'OPERAND' and token.subtype == 'RANGE'
+
+
+def _cross_sheet_targets(formula, sheet_name):
+    if not isinstance(formula, str) or '!' not in formula:
+        return ()
+    try:
+        tokens = Tokenizer(formula).items
+    except TokenizerError:
+        return ()
+    targets = (_static_reference_sheet(token.value, sheet_name)
+               for token in tokens if _is_range_token(token))
+    return tuple(dict.fromkeys(name for name in targets
+                               if name and name.casefold() != sheet_name.casefold()))
+
+
+def index_split_dependencies(sheets):
+    """Index source rows, columns and direct dependencies for the split dialog."""
+    actual_names = {name.casefold(): name for name in sheets}
+    result = {}
+    for name, rows in sheets.items():
+        references = []
+        for number, row in enumerate(rows, 1):
+            for column, cell in enumerate(row, 1):
+                if not isinstance(cell, FormulaCell):
+                    continue
+                targets = _cross_sheet_targets(cell.formula, name)
+                if targets:
+                    references.append((number, column, tuple(
+                        actual_names.get(target.casefold(), target) for target in targets)))
+        if references:
+            result[name] = references
+    return result
+
+
+def split_dependency_targets(rows, preview, indexed):
+    result = {}
+    for row, column, targets in indexed:
+        if column == preview.split_column:
+            continue
+        if row < preview.data_start_row or _group_value(rows[row - 1], preview.split_column):
+            result.update(dict.fromkeys(targets))
+    return tuple(result)
 
 
 def _check_unsupported_package_features(source):
@@ -417,7 +484,7 @@ def _translated_output_range(reference, split_column, row_mapping):
 
 
 def _translate_preserved_formula(formula, sheet_name, destination_sheet_name,
-                                  split_column, row_mapping):
+                                  split_column, row_mapping, retained=()):
     if not isinstance(formula, str):
         raise InputError('数组公式或数据表公式无法安全迁移')
     try:
@@ -430,7 +497,15 @@ def _translate_preserved_formula(formula, sheet_name, destination_sheet_name,
         if (token.type == 'FUNC' and token.subtype == 'OPEN'
                 and value[:-1].split('.')[-1].upper() in ('OFFSET', 'INDIRECT')):
             raise InputError('公式含动态引用「%s」' % value[:-1])
-        if token.type == 'OPERAND' and token.subtype == 'RANGE':
+        if _is_range_token(token):
+            target = _static_reference_sheet(value, sheet_name)
+            if target and target.casefold() != sheet_name.casefold():
+                if target.casefold() not in retained:
+                    raise InputError('跨 Sheet 公式依赖「%s」，请将该 Sheet 原样保留'
+                                     '（--retain-sheet），或明确选择按值拆分（--cross-sheet-values）'
+                                     % target)
+                pieces.append(value)
+                continue
             parts = _formula_reference_parts(value, sheet_name)
             if parts is None:
                 raise InputError('公式含无法安全调整的复杂引用「%s」' % value)
@@ -589,7 +664,8 @@ def _preserve_dimensions(worksheet, split_column, row_mapping,
         worksheet.row_dimensions[destination_row] = copied
 
 
-def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name):
+def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name, *,
+                      retained=(), cache_rows=None):
     split_column = preview.split_column
     start = preview.data_start_row
     row_mapping = {row: row for row in range(1, start)}
@@ -602,6 +678,7 @@ def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name):
                              % cell.coordinate)
 
     formulas = []
+    fixed_values = []
     for source_row, destination_row in row_mapping.items():
         for source_column in range(1, worksheet.max_column + 1):
             if source_column == split_column:
@@ -610,9 +687,18 @@ def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name):
             if cell.data_type != 'f' or not cell.value:
                 continue
             destination_column = source_column - (1 if source_column > split_column else 0)
+            if cache_rows is not None and _cross_sheet_targets(cell.value, worksheet.title):
+                cache = cache_rows[source_row - 1][source_column - 1]
+                if (not isinstance(cache, FormulaCell) or cache.formula != cell.value
+                        or cache.cached_value is None):
+                    raise InputError('单元格 %s 没有可用的来源公式缓存。请在 Excel 重算并保存后重试。'
+                                     % cell.coordinate)
+                fixed_values.append((destination_row, destination_column, cache))
+                continue
             try:
                 formula = _translate_preserved_formula(
-                    cell.value, worksheet.title, destination_sheet_name, split_column, row_mapping)
+                    cell.value, worksheet.title, destination_sheet_name, split_column, row_mapping,
+                    retained)
             except InputError as exc:
                 raise InputError('单元格 %s 无法迁移：%s。请调整引用后重试。'
                                  % (cell.coordinate, exc))
@@ -649,6 +735,13 @@ def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name):
 
     for destination_row, destination_column, formula in formulas:
         worksheet.cell(destination_row, destination_column).value = formula
+    for destination_row, destination_column, cache in fixed_values:
+        cell = worksheet.cell(destination_row, destination_column)
+        cell.value = cache.cached_value
+        if cache.cached_type in ('s', 'inlineStr', 'str'):
+            cell.data_type = 's'
+        elif cache.cached_type == 'e':
+            cell.data_type = 'e'
 
     _preserve_dimensions(
         worksheet, split_column, row_mapping,
@@ -748,25 +841,76 @@ def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name):
         _update_chart_references(worksheet, destination_sheet_name, split_column, row_mapping)
     else:
         worksheet._charts = []
+    return len(fixed_values)
 
 
-def _write_preserved_xlsx(source, filepath, group,
-                          rename_sheet=False, logger=None):
+def _check_retained_dependencies(workbook, retained_sheets):
+    allowed = {name.casefold() for name in retained_sheets}
+    worksheet_names = {sheet.title for sheet in workbook.worksheets}
+    for name in retained_sheets:
+        if name not in worksheet_names:
+            raise InputError('找不到要原样保留的工作表「%s」，请检查名称。' % name)
+        sheet = workbook[name]
+        if (sheet._charts or sheet._images or sheet._pivots or sheet.defined_names
+                or sheet.conditional_formatting or sheet.data_validations.dataValidation
+                or any(column.calculatedColumnFormula or column.totalsRowFormula
+                       for table in sheet.tables.values() for column in table.tableColumns)):
+            raise InputError('依赖 Sheet「%s」含无法确认依赖关系的对象或规则。'
+                             '请使用普通数据工作表，或对明细选择按值拆分且取消保留该表。' % name)
+        for row in sheet.iter_rows():
+            for cell in row:
+                if cell.data_type != 'f':
+                    continue
+                try:
+                    tokens = Tokenizer(cell.value).items if isinstance(cell.value, str) else None
+                except TokenizerError:
+                    tokens = None
+                location = '依赖 Sheet「%s」的 %s' % (name, cell.coordinate)
+                if tokens is None:
+                    raise InputError('%s 含无法确认的公式。请检查公式或取消原样保留。' % location)
+                for token in tokens:
+                    if (token.type == 'FUNC' and token.subtype == 'OPEN'
+                            and token.value[:-1].split('.')[-1].upper() in
+                            ('INDIRECT', 'OFFSET', 'SHEET', 'SHEETS')):
+                        raise InputError('%s 含无法确认的动态引用。请检查公式或取消原样保留。'
+                                         % location)
+                    if _is_range_token(token):
+                        target = _static_reference_sheet(token.value, name)
+                        if not target:
+                            raise InputError('%s 含不支持的引用「%s」。请检查公式或取消原样保留。'
+                                             % (location, token.value))
+                        if target.casefold() not in allowed:
+                            raise InputError('%s 引用了「%s」。请也将该 Sheet 原样保留，'
+                                             '或取消保留「%s」。' % (location, target, name))
+
+
+def _write_preserved_xlsx(source, filepath, group, rename_sheet=False, logger=None, *,
+                          retained_sheets=(), cross_sheet_values=False):
     workbook = openpyxl.load_workbook(source, data_only=False)
     try:
+        _check_retained_dependencies(workbook, retained_sheets)
+        retained = {name.casefold() for name in retained_sheets}
         for worksheet in list(workbook.worksheets):
-            if worksheet.title not in group.sheet_plans:
+            if worksheet.title not in group.sheet_plans and worksheet.title not in retained_sheets:
                 workbook.remove(worksheet)
         only_sheet = next(iter(group.sheet_plans)) if len(group.sheet_plans) == 1 else None
-        for sheet_name, (preview, keep_rows) in group.sheet_plans.items():
+        for sheet_name, (preview, keep_rows, source_rows) in group.sheet_plans.items():
             worksheet = workbook[sheet_name]
             destination_sheet_name = (sanitize_filename(group.group_value)
                                       if rename_sheet and only_sheet == sheet_name
                                       else sheet_name)
+            if destination_sheet_name.casefold() in retained:
+                raise InputError('输出 Sheet 名「%s」与原样保留的依赖表重名，请关闭以分组值重命名。'
+                                 % destination_sheet_name)
             try:
-                _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name)
+                converted = _filter_worksheet(
+                    worksheet, preview, keep_rows, destination_sheet_name, retained=retained,
+                    cache_rows=source_rows if cross_sheet_values else None)
             except InputError as exc:
                 raise InputError('%s / Sheet「%s」：%s' % (source.name, sheet_name, exc))
+            if converted:
+                _emit(logger, '  Sheet「%s」有 %d 个跨 Sheet 公式取来源上次保存的结果，'
+                      '成为固定值且不会联动，可能是旧值。' % (sheet_name, converted))
             if destination_sheet_name != worksheet.title:
                 worksheet.title = destination_sheet_name
         if workbook.calculation is None:
@@ -787,6 +931,12 @@ def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
         raise InputError('至少需要一个 --sheet Sheet名=拆分列 配置')
     if output_dir.exists() or output_dir.is_symlink():
         raise InputError('输出目录已存在，请指定一个新目录: %s' % output_dir)
+    overlap = request.sheet_configs.keys() & set(request.retained_sheets)
+    if overlap:
+        raise InputError('Sheet「%s」不能同时参与拆分并原样保留。请选择一种用途。'
+                         % '、'.join(sorted(overlap)))
+    if source.suffix.lower() != '.xlsx' and (request.retained_sheets or request.cross_sheet_values):
+        raise InputError('依赖 Sheet 和跨 Sheet 按值选项只用于 .xlsx 工作簿。')
     try:
         validate_split_source(source)
         groups = split_tables(source, request.sheet_configs, request.rename_sheet,
@@ -804,7 +954,9 @@ def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
                 temporary_file = temporary_dir / filename
                 if source.suffix.lower() == '.xlsx':
                     _write_preserved_xlsx(
-                        source, temporary_file, sheets, request.rename_sheet, logger)
+                        source, temporary_file, sheets, request.rename_sheet, logger,
+                        retained_sheets=request.retained_sheets,
+                        cross_sheet_values=request.cross_sheet_values)
                 else:
                     output_sheets = sheets
                     if request.rename_sheet and len(request.sheet_configs) == 1:

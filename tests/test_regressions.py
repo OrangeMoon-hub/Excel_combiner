@@ -523,7 +523,7 @@ class SplitGroupingTests(FileTestCase):
                     patch.object(split.tk, 'Tk') as root, \
                     patch.object(split, '_select_file_dialog', return_value=source.name), \
                     patch.object(split, '_configure_split_dialog',
-                                 return_value=({'数据': '组别'}, False, {})), \
+                                 return_value=({'数据': '组别'}, False, {}, (), False)), \
                     patch.object(split.messagebox, 'showinfo') as completed, \
                     patch.object(split.messagebox, 'showerror') as failed:
                 root.return_value.winfo_screenwidth.return_value = 800

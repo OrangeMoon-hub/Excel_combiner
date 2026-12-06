@@ -255,10 +255,10 @@ class SplitRowLayoutTests(unittest.TestCase):
                                row_layouts={'报送': RowLayout(3, 5)})
         original_write = split_core._write_preserved_xlsx
 
-        def fail_second(source, destination, group, *args):
+        def fail_second(source, destination, group, *args, **kwargs):
             if group.group_value == '华南':
                 raise PermissionError('simulated write failure')
-            return original_write(source, destination, group, *args)
+            return original_write(source, destination, group, *args, **kwargs)
 
         with patch.object(split_core, '_write_preserved_xlsx', side_effect=fail_second):
             with self.assertRaisesRegex(ProcessingError, 'simulated write failure'):
