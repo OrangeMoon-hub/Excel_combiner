@@ -9,6 +9,7 @@ from pathlib import Path
 
 import openpyxl
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.table import Table
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -110,6 +111,105 @@ class CliTestCase(unittest.TestCase):
         self.assertEqual([sheet.cell(row, col).value for row in (3, 4, 5) for col in (1, 2)],
                          [None] * 6)
         self.assertEqual(template.read_bytes(), original)
+
+    def test_merge_resolves_separated_literal_headers_using_mapped_inputs(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount', None, 'Status'],
+                     ['old', 25, None, 'old status'], ['tail', 35, None, 'delete']],
+        })
+        first = self.workbook('first.xlsx', {'Source': [['ID', 'Amount'], ['first', 5]]})
+        second = self.workbook('second.xlsx', {'Source': [['ID', 'Status'], ['second', 'ready']]})
+        output = self.folder / 'merged.xlsx'
+
+        ambiguous = self.run_cli('merge', '--template', template, '--input', first,
+                                 '--output', output, '--sheet-map', 'Source=Data')
+        self.assertEqual(ambiguous.returncode, 3, ambiguous.stderr)
+        self.assertIn('D', ambiguous.stderr)
+        self.assertFalse(output.exists())
+
+        resolved = self.run_cli('merge', '--template', template, '--input', first, '--input',
+                                second, '--output', output, '--sheet-map', 'Source=Data')
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        workbook = openpyxl.load_workbook(output, data_only=False)
+        self.addCleanup(workbook.close)
+        self.assertEqual(list(workbook['Data'].values), [
+            ('ID', 'Amount', None, 'Status'), ('first', 5, None, None),
+            ('second', None, None, 'ready'),
+        ])
+
+    def test_merge_refuses_source_column_shift_with_template_references(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount']],
+            'Summary': [['Total'], ['=SUM(Data!B2:B9)']],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['ID', 'Amount'], ['new', 5]]})
+        output = self.folder / 'merged.xlsx'
+
+        completed = self.run_cli('merge', '--template', template, '--input', source,
+                                 '--output', output, '--add-source-column')
+
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        self.assertIn('Summary!A2', completed.stderr)
+        self.assertIn('表名', completed.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.folder.glob('merged*')), [])
+
+    def test_merge_refuses_source_column_shift_on_excel_table(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount'], ['old', 10]],
+        })
+        workbook = openpyxl.load_workbook(template)
+        workbook['Data'].add_table(Table(displayName='Records', ref='A1:B2'))
+        workbook.save(template)
+        workbook.close()
+        source = self.workbook('source.xlsx', {'Data': [['ID', 'Amount'], ['new', 5]]})
+        output = self.folder / 'merged.xlsx'
+
+        completed = self.run_cli('merge', '--template', template, '--input', source,
+                                 '--output', output, '--add-source-column')
+
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        self.assertIn('Records', completed.stderr)
+        self.assertFalse(output.exists())
+
+    def test_merge_refuses_to_overwrite_data_below_excel_table(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount'], ['old', 10], ['outside', '=SUM(B2:B2)']],
+        })
+        workbook = openpyxl.load_workbook(template)
+        workbook['Data'].add_table(Table(displayName='Records', ref='A1:B2'))
+        workbook.save(template)
+        workbook.close()
+        source = self.workbook('source.xlsx', {
+            'Data': [['ID', 'Amount'], ['new-1', 5], ['new-2', 7]],
+        })
+        output = self.folder / 'merged.xlsx'
+        original = template.read_bytes()
+
+        completed = self.run_cli('merge', '--template', template, '--input', source, '--output', output)
+
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        self.assertIn('A3', completed.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual(template.read_bytes(), original)
+
+    def test_merge_allows_source_column_with_unrelated_formula(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount']],
+            'Notes': [['Input', 'Double'], [50, '=A2*2']],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['ID', 'Amount'], ['new', 5]]})
+        output = self.folder / 'merged.xlsx'
+
+        completed = self.run_cli('merge', '--template', template, '--input', source,
+                                 '--output', output, '--add-source-column')
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        workbook = openpyxl.load_workbook(output, data_only=False)
+        self.addCleanup(workbook.close)
+        self.assertEqual(list(workbook['Data'].values),
+                         [('表名', 'ID', 'Amount'), ('source', 'new', 5)])
+        self.assertEqual(workbook['Notes']['B2'].value, '=A2*2')
 
     def test_merge_refuses_to_overwrite_existing_output(self):
         template = self.workbook('template.xlsx', {'人员': [['姓名']]})

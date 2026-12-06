@@ -138,10 +138,13 @@ class FileTestCase(unittest.TestCase):
 
     def merge_files(self, template, source, mapping):
         snapshot = merge._read_big_table(template)
-        ok, rows = merge.process_small_table(source, Path(source).name, snapshot, mapping)
+        state = merge._merge_core.MergeTaskState(
+            exceptions=merge._exceptions, cancelled_tables=merge._cancelled_tables)
+        ok, rows = merge.process_small_table(
+            source, Path(source).name, snapshot, mapping, state=state)
         self.assertTrue(ok)
         output = str(self.folder / 'output.xlsx')
-        merge.write_result_with_template(template, output, rows, snapshot)
+        merge.write_result_with_template(template, output, rows, snapshot, state=state)
         return self.read_workbook(output)
 
 
@@ -311,15 +314,15 @@ class TemplateWritingTests(FileTestCase):
         self.assertEqual(wb['人员']['B2'].value, 2)
         self.assertNotEqual(wb['人员']['B2'].data_type, 'f')
 
-    def test_gui_wrappers_preserve_separated_auxiliary_column_with_source_label(self):
+    def test_gui_wrappers_preserve_auxiliary_formula_when_source_label_already_exists(self):
         template = self.workbook('template.xlsx', {
             'Data': [
-                ['ID', 'Amount', None, '=SUM(B2:C9)'],
-                [None, None, None, 17],
-                [None, None, None, '=SUM(B2:C2)*2'],
+                ['表名', 'ID', 'Amount', None, '=SUM(C2:C9)'],
+                [None, None, None, None, 17],
+                [None, None, None, None, '=C2*2'],
             ],
         })
-        self.set_formula_cache(template, 'D1', 0)
+        self.set_formula_cache(template, 'E1', 0)
         source = self.workbook('source.xlsx', {
             'Data': [['Amount', 'ID'], ['=2+3', 'new']],
         })
@@ -329,10 +332,10 @@ class TemplateWritingTests(FileTestCase):
         result = self.merge_files(template, source, {'Data': 'Data'})
         sheet = result['Data']
         self.assertEqual(tuple(cell.value for cell in sheet[1]),
-                         ('表名', 'ID', 'Amount', '=SUM(B2:C9)'))
-        self.assertEqual(tuple(cell.value for cell in sheet[2]), ('source', 'new', 5, 17))
+                         ('表名', 'ID', 'Amount', None, '=SUM(C2:C9)'))
+        self.assertEqual(tuple(cell.value for cell in sheet[2]), ('source', 'new', 5, None, 17))
         self.assertEqual(sheet['C2'].data_type, 'n')
-        self.assertEqual(sheet['D3'].value, '=SUM(B2:C2)*2')
+        self.assertEqual(sheet['E3'].value, '=C2*2')
 
     def test_template_blank_header_columns_keep_their_existing_positions(self):
         template = self.workbook('template.xlsx', {
@@ -354,21 +357,60 @@ class TemplateWritingTests(FileTestCase):
         self.assertIsNone(sheet['D3'].value)
         self.assertEqual(sheet['F1'].value, '=SUM(C2:C9)')
 
-    def test_template_with_only_body_formulas_keeps_legacy_data_width(self):
+    def test_template_with_separated_body_formulas_or_constants_preserves_them(self):
+        for formula in ('=B2*2', 27):
+            with self.subTest(formula=formula):
+                template = self.workbook('template.xlsx', {
+                    'Data': [
+                        ['ID', 'Amount'],
+                        ['old-1', 10, None, formula],
+                        ['old-2', 20, None, 17],
+                    ],
+                })
+                source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+                result = self.merge_files(template, source, {'Data': 'Data'})
+                sheet = result['Data']
+                self.assertEqual(tuple(cell.value for cell in sheet[2][:2]), ('new', 5))
+                self.assertIsNone(sheet['A3'].value)
+                self.assertIsNone(sheet['B3'].value)
+                self.assertEqual(sheet['D2'].value, formula)
+                self.assertEqual(sheet['D3'].value, 17)
+
+    def test_template_table_defines_both_edges_of_old_data(self):
         template = self.workbook('template.xlsx', {
             'Data': [
-                ['ID', 'Amount'],
+                ['ID', 'Amount', None, 'Check'],
                 ['old-1', 10, None, '=B2*2'],
-                ['old-2', None, None, 17],
+                ['old-2', 20, None, 17],
+                ['outside the table', 31],
             ],
         })
+        workbook = openpyxl.load_workbook(template)
+        workbook['Data'].add_table(Table(displayName='Records', ref='A1:B3'))
+        workbook.save(template)
+        workbook.close()
         source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
 
         result = self.merge_files(template, source, {'Data': 'Data'})
         sheet = result['Data']
         self.assertEqual(tuple(cell.value for cell in sheet[2][:2]), ('new', 5))
-        self.assertIsNone(sheet['D2'].value)
-        self.assertIsNone(sheet['D3'].value)
+        self.assertEqual(tuple(cell.value for cell in sheet[3][:2]), (None, None))
+        self.assertEqual(tuple(cell.value for cell in sheet[4][:2]), ('outside the table', 31))
+        self.assertEqual(sheet['D1'].value, 'Check')
+        self.assertEqual(sheet['D2'].value, '=B2*2')
+        self.assertEqual(sheet['D3'].value, 17)
+        self.assertEqual(sheet.tables['Records'].ref, 'A1:B3')
+
+    def test_template_keeps_unmapped_isolated_constant_in_header_row(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount', None, 17]],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        self.assertEqual((result['Data']['D1'].value, result['Data']['D1'].data_type), (17, 'n'))
+        self.assertEqual(result['Data']['B2'].value, 5)
 
     def test_shorter_update_clears_old_tail_without_changing_source_or_styles(self):
         template = self.workbook('template.xlsx', {

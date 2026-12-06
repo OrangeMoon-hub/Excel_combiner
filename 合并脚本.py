@@ -1600,9 +1600,10 @@ def _read_big_table(filepath):
         filepath, add_source_column=_add_source_column, logger=log)
 
 
-def process_small_table(filepath, filename, big_snapshot, sheet_mapping=None):
-    state = _merge_core.MergeTaskState(
-        exceptions=_exceptions, cancelled_tables=_cancelled_tables)
+def process_small_table(filepath, filename, big_snapshot, sheet_mapping=None, *, state=None):
+    if state is None:
+        state = _merge_core.MergeTaskState(
+            exceptions=_exceptions, cancelled_tables=_cancelled_tables)
     decisions = _merge_core.MergeDecisions(
         extra_sheet_map=lambda fn, sheets, targets: _extra_sheet_map_dialog(
             fn, sheets, targets),
@@ -1624,9 +1625,10 @@ def process_small_table(filepath, filename, big_snapshot, sheet_mapping=None):
         return False, None
 
 
-def write_result_with_template(template_path, output_path, row_data_dict, big_snapshot):
+def write_result_with_template(template_path, output_path, row_data_dict, big_snapshot, *, state=None):
     return _merge_core.write_result_with_template(
-        template_path, output_path, row_data_dict, big_snapshot)
+        template_path, output_path, row_data_dict, big_snapshot, state=state,
+        add_source_column=_add_source_column)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1751,6 +1753,8 @@ def main():
     for sheet_name in _big_table_snapshot:
         result[sheet_name] = []
 
+    state = _merge_core.MergeTaskState(
+        exceptions=_exceptions, cancelled_tables=_cancelled_tables)
     success_count = 0
     for idx, small_file in enumerate(small_files, 1):
         log('─' * 40)
@@ -1759,7 +1763,7 @@ def main():
         sheet_mapping = overview.get(small_file, None)
 
         ok, row_cache = process_small_table(
-            small_path, small_file, _big_table_snapshot, sheet_mapping=sheet_mapping)
+            small_path, small_file, _big_table_snapshot, sheet_mapping=sheet_mapping, state=state)
         if not ok:
             log('  → 已跳过')
             continue
@@ -1770,7 +1774,7 @@ def main():
         log('  → 已合并 %d 行' % sum(len(r) for r in row_cache.values()))
 
     log('─' * 40)
-    log('合并完成: %d/%d 个文件成功合并, %d 个被取消' %
+    log('数据处理结束: %d/%d 个文件已读取并合并，%d 个被取消' %
         (success_count, len(small_files), len(_cancelled_tables)))
 
     if success_count == 0 and not _cancelled_tables:
@@ -1827,11 +1831,16 @@ def main():
 
     try:
         written_sheets, all_sheet_names = write_result_with_template(
-            template_path, output_path, output_sheets, _big_table_snapshot)
+            template_path, output_path, output_sheets, _big_table_snapshot, state=state)
         log('✅ 已生成: %s' % output_path)
         log('  数据写入 Sheet: %s' % ', '.join(written_sheets))
         log('  保留模板全部 Sheet: %s (含图表/公式/合并单元格/格式)' %
             ', '.join(all_sheet_names))
+    except _merge_core.InputError as e:
+        messagebox.showerror('无法安全合并', str(e))
+        log('未生成合并结果: %s' % e)
+        _root.destroy()
+        return
     except Exception as e:
         messagebox.showerror('写入失败',
                              '无法写入 %s:\n%s\n'
