@@ -137,6 +137,77 @@ class CliTestCase(unittest.TestCase):
             ('second', None, None, 'ready'),
         ])
 
+    def test_merge_rejects_unmapped_template_content_without_clear_bounds(self):
+        source = self.workbook('source.xlsx', {'Data': [['ID', 'Amount'], ['new', 5]]})
+        cases = [
+            ([['ID', 'Amount', 'Summary'], ['old', 10, '=SUM(B2:B3)'],
+              ['tail', 99, 17]], 'C2'),
+            ([['ID', 'Flag', 'Amount'], ['old', None, 10], ['tail', False, 99]], 'B3'),
+            ([['ID', 'Amount'], ['old', 10, 0]], 'C2'),
+            ([['ID', None, 'Amount'], ['old', '=C2*2', 10]], 'B2'),
+            ([['ID', None, 'Amount'], ['old', None, 10], [None, 17]], 'B3'),
+        ]
+        for index, (rows, conflict) in enumerate(cases):
+            with self.subTest(conflict=conflict):
+                template = self.workbook('template.xlsx', {'Data': rows})
+                original = template.read_bytes()
+                output = self.folder / ('merged-%d.xlsx' % index)
+
+                completed = self.run_cli(
+                    'merge', '--template', template, '--input', source, '--output', output)
+
+                self.assertEqual(completed.returncode, 3, completed.stdout)
+                self.assertIn(conflict, completed.stderr)
+                self.assertIn('A1', completed.stderr)
+                self.assertNotIn('合并完成', completed.stdout)
+                self.assertEqual(list(self.folder.glob(output.stem + '*')), [])
+                self.assertEqual(template.read_bytes(), original)
+
+    def test_merge_allows_missing_fields_when_empty_or_inside_explicit_table(self):
+        source = self.workbook('source.xlsx', {'Data': [['ID', 'Amount'], ['new', 5]]})
+        for is_table in (False, True):
+            with self.subTest(is_table=is_table):
+                template = self.workbook('template-%s.xlsx' % is_table, {
+                    'Data': [
+                        ['ID', 'Optional', 'Amount', 'Check'],
+                        ['old', 'erase' if is_table else None, 10, '=SUM(C2:C3)' if is_table else None],
+                        ['tail', 'erase' if is_table else None, 99, 17 if is_table else None],
+                    ],
+                })
+                if is_table:
+                    workbook = openpyxl.load_workbook(template)
+                    workbook['Data'].add_table(Table(displayName='Records', ref='A1:C3'))
+                    workbook.save(template)
+                    workbook.close()
+                output = self.folder / ('merged-%s.xlsx' % is_table)
+
+                completed = self.run_cli(
+                    'merge', '--template', template, '--input', source, '--output', output)
+
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                workbook = openpyxl.load_workbook(output, data_only=False)
+                self.addCleanup(workbook.close)
+                sheet = workbook['Data']
+                self.assertEqual(tuple(cell.value for cell in sheet[2][:3]), ('new', None, 5))
+                self.assertEqual(tuple(cell.value for cell in sheet[3][:3]), (None, None, None))
+                self.assertEqual(sheet['B1'].value, 'Optional')
+                self.assertEqual(sheet['D2'].value, '=SUM(C2:C3)' if is_table else None)
+                self.assertEqual(sheet['D3'].value, 17 if is_table else None)
+
+    def test_merge_does_not_convert_an_unmapped_first_row_constant_to_text(self):
+        template = self.workbook('template.xlsx', {'Data': [['ID', 'Amount', 17]]})
+        source = self.workbook('source.xlsx', {'Data': [['ID', 'Amount'], ['new', 5]]})
+        output = self.folder / 'merged.xlsx'
+
+        completed = self.run_cli('merge', '--template', template, '--input', source, '--output', output)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        workbook = openpyxl.load_workbook(output, data_only=False)
+        self.addCleanup(workbook.close)
+        sheet = workbook['Data']
+        self.assertEqual((sheet['C1'].value, sheet['C1'].data_type), (17, 'n'))
+        self.assertEqual((sheet['A2'].value, sheet['B2'].value), ('new', 5))
+
     def test_merge_refuses_source_column_shift_with_template_references(self):
         template = self.workbook('template.xlsx', {
             'Data': [['ID', 'Amount']],
