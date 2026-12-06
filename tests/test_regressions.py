@@ -40,7 +40,7 @@ split = load_script('excel_split', '拆分脚本.py')
 class VersionMetadataTests(unittest.TestCase):
     def test_release_version_is_synced_across_scripts_and_release_docs(self):
         version = merge.APP_VERSION
-        self.assertRegex(version, r'^\d+\.\d+$')
+        self.assertRegex(version, r'^\d+\.\d+(?:\.\d+)?$')
         self.assertEqual(split.APP_VERSION, version)
         self.assertEqual(package_version, version)
         self.assertTrue((ROOT / 'README.md').read_text(encoding='utf-8').startswith(
@@ -49,6 +49,8 @@ class VersionMetadataTests(unittest.TestCase):
                       (ROOT / 'PRD_Excel小表并大表工具.md').read_text(encoding='utf-8'))
         self.assertIn('## %s —' % version,
                       (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8'))
+        self.assertIn('v%s' % version, (ROOT / ('docs/prd/v%s.md' % version))
+                      .read_text(encoding='utf-8').splitlines()[0])
 
 
 class FileTestCase(unittest.TestCase):

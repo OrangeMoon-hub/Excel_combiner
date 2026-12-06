@@ -23,11 +23,18 @@ class MergeRunResult:
 
 
 @dataclass(frozen=True)
+class RowLayout:
+    header_row: int = 1
+    data_start_row: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class SplitRequest:
     source: Path
     output_dir: Path
     sheet_configs: Dict[str, str]
     rename_sheet: bool = False
+    row_layouts: Dict[str, RowLayout] = field(default_factory=dict)
 
 
 @dataclass

@@ -10,6 +10,7 @@ from pathlib import Path
 import openpyxl
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table
+from excel_combiner import __version__
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,14 +52,14 @@ class CliTestCase(unittest.TestCase):
     def test_version_is_available_without_starting_gui(self):
         completed = self.run_cli('--version')
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), 'Excel Combiner 1.7')
+        self.assertEqual(completed.stdout.strip(), 'Excel Combiner %s' % __version__)
 
     def test_gui_entry_versions_are_ascii_and_do_not_start_gui(self):
         environment = os.environ.copy()
         environment['PYTHONUTF8'] = '1'
         for script, expected in (
-                ('合并脚本.py', 'Excel Combiner Merge 1.7'),
-                ('拆分脚本.py', 'Excel Combiner Split 1.7')):
+                ('合并脚本.py', 'Excel Combiner Merge %s' % __version__),
+                ('拆分脚本.py', 'Excel Combiner Split %s' % __version__)):
             completed = subprocess.run(
                 [sys.executable, str(ROOT / script), '--version'],
                 cwd=str(ROOT), env=environment, text=True, encoding='utf-8',

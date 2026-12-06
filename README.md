@@ -1,16 +1,23 @@
-# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7
+# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.2
 
 [![AI Vibe-Coding](https://img.shields.io/badge/AI_Vibe--Coding-🤖-purple)](https://github.com/OrangeMoon-hub/Excel_combiner)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Data integrity tests](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml/badge.svg)](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml)
 
+## 1.7.2 从指定行拆分（本地候选）
+
+- 在拆分配置中为参与的 Sheet 设置「表头行」和「从第几行读取」。默认第 1、2 行，明细起点可跟随表头或单独指定。
+- 输出保留明细起点前的原行号。组内明细从同一起点连续写入，继续删除用于分组的列。公式或对象无法安全迁移时停止，并保留输入与已有结果。
+- CLI 的 `split` 可加 `--row-layout rows.json`，文件例如 `{"报送":{"header_row":3,"data_start_row":5}}`。未设置的 Sheet 沿用默认行号。同版 [PRD](docs/prd/v1.7.2.md) 说明格式边界和验收状态。
+- 开发基线为本地 v1.7 的 `52a8b89`。v1.7.1 的合并行号设置仍待实现，真实合并到拆分联调需要该候选。
+
 ## 1.7 可信内核与自动化入口
 
 - 合并、拆分业务处理已提取到不导入 tkinter 的 `excel_combiner` 核心包；原有两个图形入口继续可用，并调用同一核心。
 - 新增受支持的 `python -m excel_combiner` 命令行入口，可无弹窗执行合并或拆分，适合重复任务和自动验收。
 - CLI 对缺失文件、未映射 Sheet、无效拆分列和需要人工决定的数据丢弃风险返回明确的非零退出码，不把失败结果当成功。
-- 当前共有 62 项自动化测试；新增输出防覆盖、无缓存公式警告、空拆分值守恒日志、规则公式迁移、跨分组规则拒绝和失败日志一致性回归。
+- v1.7 当时有 62 项自动化测试，覆盖输出防覆盖、缓存公式警告、空拆分值守恒、规则公式、跨分组拒绝和失败日志。
 - `.xlsx/.xlsm` 数据行在合并和拆分时保留数值、布尔、日期和文本类型；文本编号（如 `00123`）不会被改成数值。
 - `.xlsx` 拆分保留已验证的单元格样式、自定义数字/日期格式、表格、同 Sheet 图表和冻结窗格；无法安全保留的公式、宏和控件在写出前停止，不生成伪成功文件。
 - Windows CI 构建合并、拆分两个 PyInstaller EXE，并用 `--version` 完成最小启动冒烟。

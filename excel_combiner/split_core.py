@@ -8,16 +8,18 @@ from collections import OrderedDict
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional
+from typing import Callable, Optional
 
 import openpyxl
 from openpyxl.formula import Tokenizer
+from openpyxl.formula.tokenizer import TokenizerError
 from openpyxl.utils import (column_index_from_string, coordinate_to_tuple,
                             get_column_letter, range_boundaries)
-from openpyxl.worksheet.cell_range import MultiCellRange
+from openpyxl.workbook.properties import CalcProperties
+from openpyxl.worksheet.cell_range import CellRange, MultiCellRange
 
 from .errors import InputError, ProcessingError
-from .models import SplitRequest, SplitRunResult
+from .models import RowLayout, SplitRequest, SplitRunResult
 
 
 Logger = Optional[Callable[[str], None]]
@@ -45,11 +47,12 @@ class SplitGroup(dict):
     def __init__(self, group_value):
         super().__init__()
         self.group_value = group_value
+        self.sheet_plans = {}
 
 
 def read_csv(filepath):
     with open(filepath, 'r', encoding='utf-8-sig') as source:
-        rows = [row for row in csv.reader(source) if row]
+        rows = list(csv.reader(source))
     return {'Sheet1': rows} if rows else {}
 
 
@@ -61,22 +64,21 @@ def read_xlsx(filepath):
         for worksheet in formula_wb.worksheets:
             value_ws = value_wb[worksheet.title]
             sheet_data = []
-            for row_number, cells in enumerate(worksheet.iter_rows(), 1):
+            for cells, cached in zip(worksheet.iter_rows(), value_ws.iter_rows(values_only=True)):
                 row_values = []
-                for column_number, cell in enumerate(cells, 1):
+                for cell, cached_value in zip(cells, cached):
                     value = cell.value
                     if cell.data_type == 'f':
                         value = FormulaCell(
                             formula=value if str(value).startswith('=') else '=' + str(value),
                             origin=cell.coordinate,
                             sheet_name=worksheet.title,
-                            cached_value=value_ws.cell(row=row_number, column=column_number).value,
+                            cached_value=cached_value,
                         )
                     elif value is None:
                         value = ''
                     row_values.append(value)
-                if any(value != '' and value is not None for value in row_values):
-                    sheet_data.append(row_values)
+                sheet_data.append(row_values)
             result[worksheet.title] = sheet_data
         return result
     finally:
@@ -150,7 +152,7 @@ def _translate_split_formula(formula_cell, destination, logger=None):
         return None
 
 
-def write_xlsx(filepath, sheets_data, logger=None):
+def write_xlsx(filepath, sheets_data, logger=None, *, literal_text=False):
     workbook = openpyxl.Workbook()
     workbook.remove(workbook.active)
     translated_count = 0
@@ -172,6 +174,8 @@ def write_xlsx(filepath, sheets_data, logger=None):
                         cell.value = ''
                 else:
                     cell.value = '' if value is None else value
+                    if literal_text and isinstance(value, str):
+                        cell.data_type = 's'
     workbook.calculation.calcMode = 'auto'
     workbook.calculation.fullCalcOnLoad = True
     workbook.calculation.forceFullCalc = True
@@ -214,9 +218,64 @@ def _split_output_value(value, removed_column):
     return value if value is not None else ''
 
 
-def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None):
+@dataclass(frozen=True)
+class SplitSheetPreview:
+    header_row: int
+    data_start_row: int
+    headers: tuple
+    split_column: Optional[int]
+    first_record_row: Optional[int]
+    first_group: Optional[str]
+
+
+def _has_data(row):
+    return any(value not in ('', None) for value in row)
+
+
+def _group_value(row, column):
+    value = _plain_cell_value(row[column - 1]) if column <= len(row) else None
+    return str(value).strip() if value is not None else ''
+
+
+def inspect_split_sheet(filepath, sheet_name, rows, layout=RowLayout(), split_name=None):
+    """Resolve physical row numbers and the selected column for preview and execution."""
+    location = '%s / Sheet「%s」' % (Path(filepath).name, sheet_name)
+    header = layout.header_row
+    start = layout.data_start_row
+    if type(header) is not int or not 1 <= header <= min(len(rows), 1048576):
+        raise InputError('%s 的表头行 %s 无效，请输入文件内的正整数行号。' % (location, header))
+    start = header + 1 if start is None else start
+    if (type(start) is not int or not header < start <= min(len(rows) + 1, 1048576)
+            or (start == len(rows) + 1 and header != len(rows))):
+        raise InputError('%s 的明细起始行 %s 无效，请选择表头第 %d 行之后的可读行。'
+                         % (location, start, header))
+    headers = tuple('' if _plain_cell_value(cell) is None else str(_plain_cell_value(cell)).strip()
+                    for cell in rows[header - 1])
+    if not any(headers):
+        raise InputError('%s 第 %d 行没有字段，请重新选择表头行。' % (location, header))
+    column = None
+    if split_name is not None:
+        matches = [index for index, name in enumerate(headers, 1)
+                   if name and name == split_name.strip()]
+        if len(matches) != 1:
+            reason = '存在同名拆分列' if matches else '未找到拆分列'
+            raise InputError('%s 第 %d 行%s「%s」，请在表头中选择一个唯一字段。'
+                             % (location, header, reason, split_name))
+        column = matches[0]
+    first = next((number for number in range(start, len(rows) + 1)
+                  if _has_data(rows[number - 1])), None)
+    group = _group_value(rows[first - 1], column) if first and column else None
+    return SplitSheetPreview(header, start, headers, column, first, group)
+
+
+def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None, *, row_layouts=None):
     filename = Path(filepath).name
     _emit(logger, '正在读取大表: %s' % filename)
+    layouts = row_layouts or {}
+    unused = layouts.keys() - sheet_configs.keys()
+    if unused:
+        raise InputError('%s 的行号配置包含未参与拆分的 Sheet：%s。请检查 --sheet 配置。'
+                         % (filename, '、'.join(sorted(unused))))
     try:
         all_sheets = read_table(filepath)
     except Exception as exc:
@@ -224,103 +283,64 @@ def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None):
     if not all_sheets:
         raise InputError('文件无数据: %s' % filename)
 
-    value_sheets = {}
+    plans = {}
     sheet_groups = {}
+    group_values = {}
     total_rows = 0
-    skipped_empty = 0
-    valid_configs = 0
-    for sheet_name, split_col in sheet_configs.items():
-        data = all_sheets.get(sheet_name)
-        if not data:
-            raise InputError('Sheet「%s」不存在于文件中' % sheet_name)
-        if not data[0]:
-            raise InputError('Sheet「%s」表头为空' % sheet_name)
-        header = [str(_plain_cell_value(item)) if _plain_cell_value(item) is not None else ''
-                  for item in data[0]]
-        try:
-            split_idx = header.index(split_col)
-        except ValueError:
-            stripped_header = [item.strip() for item in header]
-            try:
-                split_idx = stripped_header.index(split_col.strip())
-            except ValueError:
-                raise InputError('Sheet「%s」未找到拆分列「%s」' % (sheet_name, split_col))
-        valid_configs += 1
-        new_header = [str(item) if item is not None else ''
-                      for index, item in enumerate(header) if index != split_idx]
+    for sheet_name, split_name in sheet_configs.items():
+        if sheet_name not in all_sheets:
+            raise InputError('%s 中没有 Sheet「%s」，请更正参与 Sheet。' % (filename, sheet_name))
+        rows = all_sheets[sheet_name]
+        preview = inspect_split_sheet(filepath, sheet_name, rows,
+                                      layouts.get(sheet_name, RowLayout()), split_name)
+        plans[sheet_name] = preview
         sheet_groups[sheet_name] = {}
-        sheet_skipped = 0
-        for row in data[1:]:
-            if not row or all(item == '' or item is None for item in row):
+        skipped = 0
+        for number in range(preview.data_start_row, len(rows) + 1):
+            row = rows[number - 1]
+            if not _has_data(row):
                 continue
-            value = _plain_cell_value(row[split_idx]) if split_idx < len(row) else ''
-            value = str(value).strip() if value is not None else ''
+            value = _group_value(row, preview.split_column)
             if not value:
-                sheet_skipped += 1
-                skipped_empty += 1
+                skipped += 1
+                _emit(logger, '  %s / Sheet「%s」第 %d 行：拆分值为空，已跳过'
+                      % (filename, sheet_name, number))
                 continue
-            new_row = [_split_output_value(row[index], split_idx + 1)
-                       if index < len(row) else ''
-                       for index in range(len(row)) if index != split_idx]
-            sheet_groups[sheet_name].setdefault(value, [new_header]).append(new_row)
-            value_sheets.setdefault(value, set()).add(sheet_name)
-        rows_added = sum(len(group) - 1 for group in sheet_groups[sheet_name].values())
-        _emit(logger, '  Sheet「%s」: %d 行%s' % (
-            sheet_name, rows_added, '，跳过 %d 个空值' % sheet_skipped if sheet_skipped else ''))
-        total_rows += rows_added
-    if valid_configs == 0:
-        raise InputError('没有可执行的 Sheet 拆分配置')
+            sheet_groups[sheet_name].setdefault(value, []).append(number)
+            group_values[value] = None
+        count = sum(map(len, sheet_groups[sheet_name].values()))
+        total_rows += count
+        _emit(logger, '  Sheet「%s」: 表头第 %d 行，明细从第 %d 行，%d 行%s' % (
+            sheet_name, preview.header_row, preview.data_start_row, count,
+            '，跳过 %d 个空值' % skipped if skipped else ''))
 
     result = {}
-    selected_sheets = list(sheet_configs)
     used_filenames = set()
-    for value in value_sheets:
-        base_name = sanitize_filename(value)
-        safe_value = base_name
+    for value in group_values:
+        base = sanitize_filename(value)
+        safe_value = base
         counter = 2
         while safe_value.casefold() in used_filenames:
             suffix = '_%d' % counter
-            safe_value = base_name[:31 - len(suffix)] + suffix
+            safe_value = base[:31 - len(suffix)] + suffix
             counter += 1
         used_filenames.add(safe_value.casefold())
-        result[safe_value] = SplitGroup(value)
-        for sheet_name in selected_sheets:
-            if value in sheet_groups[sheet_name]:
-                result[safe_value][sheet_name] = sheet_groups[sheet_name][value]
-            else:
-                data = all_sheets[sheet_name]
-                header = [str(_plain_cell_value(item)) if _plain_cell_value(item) is not None else ''
-                          for item in data[0]]
-                split_col = sheet_configs[sheet_name]
-                try:
-                    split_idx = header.index(split_col)
-                except ValueError:
-                    split_idx = [item.strip() for item in header].index(split_col.strip())
-                result[safe_value][sheet_name] = [[item for index, item in enumerate(header)
-                                                   if index != split_idx]]
+        group = SplitGroup(value)
+        for sheet_name, preview in plans.items():
+            records = sheet_groups[sheet_name].get(value, [])
+            group.sheet_plans[sheet_name] = (preview, records)
+            source_rows = all_sheets[sheet_name]
+            retained = list(range(1, preview.data_start_row)) + records
+            # The flat row representation is used by CSV and the legacy adapter.
+            group[sheet_name] = [
+                [_split_output_value(cell, preview.split_column)
+                 for index, cell in enumerate(source_rows[number - 1], 1)
+                 if index != preview.split_column]
+                for number in retained
+            ]
+        result[safe_value] = group
     _emit(logger, '拆分分组统计: 共 %d 行，%d 个非空分组' % (total_rows, len(result)))
     return result
-
-
-def _split_column_index(worksheet, split_column_name):
-    headers = [str(cell.value).strip() if cell.value is not None else ''
-               for cell in worksheet[1]]
-    try:
-        return headers.index(split_column_name) + 1
-    except ValueError:
-        stripped_name = split_column_name.strip()
-        try:
-            return headers.index(stripped_name) + 1
-        except ValueError:
-            raise InputError('Sheet「%s」未找到拆分列「%s」' %
-                             (worksheet.title, split_column_name))
-
-
-def _row_group_value(worksheet, row_number, split_column):
-    value = worksheet.cell(row=row_number, column=split_column).value
-    if value is None:
-        return ''
-    return str(value).strip()
 
 
 def _formula_reference_parts(reference, current_sheet):
@@ -340,59 +360,6 @@ def _formula_reference_parts(reference, current_sheet):
     if not all(parsed):
         return None
     return sheet_name, explicit_sheet, parsed
-
-
-def _check_formula_safety(workbook, sheet_configs):
-    """Reject formula dependencies that cannot survive filtering without data leaks."""
-    contexts = {}
-    for sheet_name, split_column_name in sheet_configs.items():
-        if sheet_name not in workbook.sheetnames:
-            raise InputError('Sheet「%s」不存在于文件中' % sheet_name)
-        worksheet = workbook[sheet_name]
-        split_column = _split_column_index(worksheet, split_column_name)
-        row_groups = {
-            row_number: _row_group_value(worksheet, row_number, split_column)
-            for row_number in range(2, worksheet.max_row + 1)
-        }
-        contexts[sheet_name] = (split_column, row_groups)
-
-    for sheet_name, (split_column, row_groups) in contexts.items():
-        worksheet = workbook[sheet_name]
-        for row_number in range(2, worksheet.max_row + 1):
-            group_value = row_groups[row_number]
-            if not group_value:
-                continue
-            for cell in worksheet[row_number]:
-                if cell.data_type != 'f' or not cell.value:
-                    continue
-                for token in Tokenizer(cell.value).items:
-                    if token.type != 'OPERAND' or token.subtype != 'RANGE':
-                        continue
-                    parts = _formula_reference_parts(token.value, sheet_name)
-                    if parts is None:
-                        raise InputError(
-                            'Sheet「%s」单元格 %s 含无法安全调整的复杂引用「%s」，已停止拆分' %
-                            (sheet_name, cell.coordinate, token.value))
-                    referenced_sheet, _, parsed = parts
-                    if referenced_sheet.casefold() != sheet_name.casefold():
-                        raise InputError(
-                            'Sheet「%s」单元格 %s 含跨 Sheet 引用「%s」，为避免 #REF! 已停止拆分' %
-                            (sheet_name, cell.coordinate, token.value))
-                    columns = [column_index_from_string(match.group(2)) for match in parsed]
-                    if min(columns) <= split_column <= max(columns):
-                        raise InputError(
-                            'Sheet「%s」单元格 %s 的公式引用了将被删除的拆分列，已停止拆分' %
-                            (sheet_name, cell.coordinate))
-                    start_row = int(parsed[0].group(4))
-                    end_row = int(parsed[-1].group(4))
-                    for referenced_row in range(min(start_row, end_row), max(start_row, end_row) + 1):
-                        if referenced_row == 1:
-                            continue
-                        if row_groups.get(referenced_row) != group_value:
-                            raise InputError(
-                                'Sheet「%s」单元格 %s 的公式依赖其他分组或将被删除的行 %d，已停止拆分' %
-                                (sheet_name, cell.coordinate, referenced_row))
-    return contexts
 
 
 def _check_unsupported_package_features(source):
@@ -427,17 +394,21 @@ def _check_unsupported_package_features(source):
         raise InputError('Excel 文件结构无效: %s' % exc)
 
 
+def validate_split_source(filepath):
+    source = Path(filepath)
+    if not source.is_file():
+        raise InputError('输入文件不存在: %s' % source)
+    _check_unsupported_package_features(source)
+
+
 def _translated_output_range(reference, split_column, row_mapping):
     min_column, min_row, max_column, max_row = range_boundaries(reference)
     if min_column == max_column == split_column:
         return None
     translated_min_column = min_column - (1 if min_column > split_column else 0)
     translated_max_column = max_column - (1 if max_column > split_column else 0)
-    mapped_rows = []
-    if min_row <= 1 <= max_row:
-        mapped_rows.append(1)
-    mapped_rows.extend(destination for source, destination in row_mapping.items()
-                       if min_row <= source <= max_row)
+    mapped_rows = [destination for source, destination in row_mapping.items()
+                   if min_row <= source <= max_row]
     if not mapped_rows:
         return None
     return '%s%d:%s%d' % (
@@ -447,9 +418,18 @@ def _translated_output_range(reference, split_column, row_mapping):
 
 def _translate_preserved_formula(formula, sheet_name, destination_sheet_name,
                                   split_column, row_mapping):
+    if not isinstance(formula, str):
+        raise InputError('数组公式或数据表公式无法安全迁移')
+    try:
+        tokens = Tokenizer(formula).items
+    except TokenizerError as exc:
+        raise InputError('无法安全解析公式: %s' % exc)
     pieces = []
-    for token in Tokenizer(formula).items:
+    for token in tokens:
         value = token.value
+        if (token.type == 'FUNC' and token.subtype == 'OPEN'
+                and value[:-1].split('.')[-1].upper() in ('OFFSET', 'INDIRECT')):
+            raise InputError('公式含动态引用「%s」' % value[:-1])
         if token.type == 'OPERAND' and token.subtype == 'RANGE':
             parts = _formula_reference_parts(value, sheet_name)
             if parts is None:
@@ -457,24 +437,21 @@ def _translate_preserved_formula(formula, sheet_name, destination_sheet_name,
             referenced_sheet, explicit_sheet, parsed = parts
             if referenced_sheet.casefold() != sheet_name.casefold():
                 raise InputError('公式含跨 Sheet 引用「%s」' % value)
+            columns = [column_index_from_string(match.group(2)) for match in parsed]
+            if min(columns) <= split_column <= max(columns):
+                raise InputError('公式引用了将被删除的拆分列')
+            referenced_rows = [int(match.group(4)) for match in parsed]
+            for row in range(min(referenced_rows), max(referenced_rows) + 1):
+                if row not in row_mapping:
+                    raise InputError('公式引用了其他分组或已删除行 %d' % row)
             translated = []
-            for match in parsed:
-                column_absolute, letters, row_absolute, row_text = match.groups()
-                column_number = column_index_from_string(letters)
-                if column_number == split_column:
-                    raise InputError('公式引用了将被删除的拆分列')
+            for match, column_number, source_row in zip(parsed, columns, referenced_rows):
+                column_absolute, _, row_absolute, _ = match.groups()
                 if column_number > split_column:
                     column_number -= 1
-                source_row = int(row_text)
-                if source_row == 1:
-                    destination_row = 1
-                elif source_row in row_mapping:
-                    destination_row = row_mapping[source_row]
-                else:
-                    raise InputError('公式引用了其他分组或已删除行 %d' % source_row)
                 translated.append('%s%s%s%d' % (
                     column_absolute, get_column_letter(column_number),
-                    row_absolute, destination_row))
+                    row_absolute, row_mapping[source_row]))
             value = ':'.join(translated)
             if explicit_sheet:
                 escaped = destination_sheet_name.replace("'", "''")
@@ -484,7 +461,7 @@ def _translate_preserved_formula(formula, sheet_name, destination_sheet_name,
 
 
 def _translate_rule_formula(formula, sheet_name, destination_sheet_name,
-                            split_column, row_mapping, rule_name):
+                            split_column, row_mapping, rule_name, rule_range):
     """Move formula-bearing worksheet rules or reject unsafe dependencies."""
     if formula is None or not isinstance(formula, str) or not formula.strip():
         return formula
@@ -497,9 +474,50 @@ def _translate_rule_formula(formula, sheet_name, destination_sheet_name,
         translated = _translate_preserved_formula(
             candidate, sheet_name, destination_sheet_name,
             split_column, row_mapping)
+        _check_relative_rule_references(candidate, rule_range, sheet_name, split_column, row_mapping)
     except InputError as exc:
-        raise InputError('%s无法安全迁移: %s' % (rule_name, exc))
+        raise InputError('%s无法安全迁移（%s）：%s。请调整引用或移除该规则。'
+                         % (rule_name, rule_range, exc))
     return translated if has_equals else translated[1:]
+
+
+def _check_relative_rule_references(formula, rule_range, sheet_name, split_column, row_mapping):
+    """A copied relative rule must mean the same thing at every retained cell."""
+    references = []
+    for token in Tokenizer(formula).items:
+        if token.type == 'OPERAND' and token.subtype == 'RANGE':
+            _, _, endpoints = _formula_reference_parts(token.value, sheet_name)
+            references.extend(match.groups() for match in endpoints if not (match[1] and match[3]))
+    if not references:
+        return
+    areas = MultiCellRange(str(rule_range)).ranges
+    if len(areas) != 1:
+        raise InputError('含相对引用的规则跨多个区域')
+    area = next(iter(areas))
+    if area.min_row not in row_mapping or area.min_col == split_column:
+        raise InputError('相对引用的区域起点会被删除')
+
+    def mapped_col(column):
+        return column - (column > split_column)
+
+    for col_absolute, letters, row_absolute, row_text in references:
+        ref_col = column_index_from_string(letters)
+        ref_row = int(row_text)
+        if not row_absolute:
+            for row, target in row_mapping.items():
+                if area.min_row <= row <= area.max_row:
+                    actual = row_mapping.get(ref_row + row - area.min_row)
+                    expected = row_mapping[ref_row] + target - row_mapping[area.min_row]
+                    if actual != expected:
+                        raise InputError('相对行引用在筛选后会错位')
+        if not col_absolute:
+            for column in range(area.min_col, area.max_col + 1):
+                if column == split_column:
+                    continue
+                original = ref_col + column - area.min_col
+                expected = mapped_col(ref_col) + mapped_col(column) - mapped_col(area.min_col)
+                if original == split_column or original > 16384 or mapped_col(original) != expected:
+                    raise InputError('相对列引用在删列后会错位')
 
 
 def _translate_multicell_range(value, split_column, row_mapping):
@@ -528,9 +546,6 @@ def _translate_chart_formula(formula, worksheet_name, destination_sheet_name,
 
 
 def _update_chart_references(worksheet, destination_sheet_name, split_column, row_mapping):
-    if not row_mapping:
-        worksheet._charts = []
-        return
     for chart in worksheet._charts:
         for series in chart.series:
             for attribute in ('val', 'cat', 'xVal', 'yVal', 'bubbleSize', 'tx'):
@@ -545,9 +560,11 @@ def _update_chart_references(worksheet, destination_sheet_name, split_column, ro
                         reference.f, worksheet.title, destination_sheet_name,
                         split_column, row_mapping)
                     if translated is None:
-                        worksheet._charts = []
-                        return
+                        raise InputError('图表引用「%s」没有可保留的单元格' % reference.f)
                     reference.f = translated
+                    for cache in ('numCache', 'strCache'):
+                        if hasattr(reference, cache):
+                            setattr(reference, cache, None)
 
 
 def _preserve_dimensions(worksheet, split_column, row_mapping,
@@ -564,10 +581,6 @@ def _preserve_dimensions(worksheet, split_column, row_mapping,
         copied.max = destination_index
         worksheet.column_dimensions[destination_letter] = copied
     worksheet.row_dimensions.clear()
-    if 1 in source_row_dimensions:
-        header = copy(source_row_dimensions[1])
-        header.index = 1
-        worksheet.row_dimensions[1] = header
     for source_row, destination_row in row_mapping.items():
         if source_row not in source_row_dimensions:
             continue
@@ -576,19 +589,34 @@ def _preserve_dimensions(worksheet, split_column, row_mapping,
         worksheet.row_dimensions[destination_row] = copied
 
 
-def _filter_worksheet(worksheet, group_value, split_column, destination_sheet_name):
-    keep_rows = [row_number for row_number in range(2, worksheet.max_row + 1)
-                 if _row_group_value(worksheet, row_number, split_column) == group_value]
-    row_mapping = {source_row: destination_row
-                   for destination_row, source_row in enumerate(keep_rows, 2)}
+def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name):
+    split_column = preview.split_column
+    start = preview.data_start_row
+    row_mapping = {row: row for row in range(1, start)}
+    row_mapping.update((source, destination)
+                       for destination, source in enumerate(keep_rows, start))
+    for row in range(1, start):
+        cell = worksheet.cell(row, split_column)
+        if row != preview.header_row and cell.value not in (None, ''):
+            raise InputError('前置区 %s 位于将删除的拆分列，请将前置内容移到保留列。'
+                             % cell.coordinate)
+
     formulas = []
     for source_row, destination_row in row_mapping.items():
         for source_column in range(1, worksheet.max_column + 1):
+            if source_column == split_column:
+                continue
             cell = worksheet.cell(row=source_row, column=source_column)
             if cell.data_type != 'f' or not cell.value:
                 continue
             destination_column = source_column - (1 if source_column > split_column else 0)
-            formulas.append((destination_row, destination_column, cell.value))
+            try:
+                formula = _translate_preserved_formula(
+                    cell.value, worksheet.title, destination_sheet_name, split_column, row_mapping)
+            except InputError as exc:
+                raise InputError('单元格 %s 无法迁移：%s。请调整引用后重试。'
+                                 % (cell.coordinate, exc))
+            formulas.append((destination_row, destination_column, formula))
 
     table_state = {
         name: (worksheet.tables[name].ref,
@@ -607,15 +635,20 @@ def _filter_worksheet(worksheet, group_value, split_column, destination_sheet_na
     conditional_rules = list(worksheet.conditional_formatting._cf_rules.items())
     data_validations = list(worksheet.data_validations.dataValidation)
     auto_filter_ref = worksheet.auto_filter.ref
+    if auto_filter_ref:
+        filter_range = CellRange(auto_filter_ref)
+        for name, (source_ref, _) in table_state.items():
+            if not filter_range.isdisjoint(CellRange(source_ref)):
+                raise InputError('普通筛选 %s 与 Excel 表「%s」(%s) 重叠，请先移除普通筛选。'
+                                 % (auto_filter_ref, name, source_ref))
 
-    for row_number in range(worksheet.max_row, 1, -1):
+    for row_number in range(worksheet.max_row, start - 1, -1):
         if row_number not in row_mapping:
             worksheet.delete_rows(row_number)
     worksheet.delete_cols(split_column)
 
     for destination_row, destination_column, formula in formulas:
-        worksheet.cell(destination_row, destination_column).value = _translate_preserved_formula(
-            formula, worksheet.title, destination_sheet_name, split_column, row_mapping)
+        worksheet.cell(destination_row, destination_column).value = formula
 
     _preserve_dimensions(
         worksheet, split_column, row_mapping,
@@ -625,18 +658,30 @@ def _filter_worksheet(worksheet, group_value, split_column, destination_sheet_na
     for source_range in source_merges:
         translated = _translated_output_range(source_range, split_column, row_mapping)
         if translated:
-            worksheet.merge_cells(translated)
+            min_col, min_row, _, _ = range_boundaries(source_range)
+            if min_row not in row_mapping or min_col == split_column:
+                raise InputError('合并区域 %s 的左上角会被删除，请先调整合并区域。'
+                                 % source_range)
+            first_cell, last_cell = translated.split(':')
+            if first_cell != last_cell:
+                worksheet.merge_cells(translated)
 
     for name, (source_ref, source_columns) in table_state.items():
         table = worksheet.tables[name]
-        if not row_mapping:
+        min_column, first_row, max_column, last_row = range_boundaries(source_ref)
+        if (first_row != preview.header_row or start != first_row + 1
+                or table.headerRowCount != 1 or table.totalsRowCount or table.totalsRowShown
+                or any(column.calculatedColumnFormula for column in source_columns)
+                or (table.autoFilter and (table.autoFilter.filterColumn or table.autoFilter.sortState))):
+            raise InputError('Excel 表「%s」区域 %s 与行号配置冲突或含无法迁移的设置。'
+                             '请对齐表头与明细行，或调整该表后重试。' % (name, source_ref))
+        if not any(first_row < row <= last_row for row in keep_rows):
             del worksheet.tables[name]
             continue
         translated_ref = _translated_output_range(source_ref, split_column, row_mapping)
         if translated_ref is None:
             del worksheet.tables[name]
             continue
-        min_column, _, max_column, _ = range_boundaries(source_ref)
         columns = list(source_columns)
         if min_column <= split_column <= max_column:
             del columns[split_column - min_column]
@@ -662,7 +707,7 @@ def _filter_worksheet(worksheet, group_value, split_column, destination_sheet_na
                 copied_rule.formula = [
                     _translate_rule_formula(
                         formula, worksheet.title, destination_sheet_name,
-                        split_column, row_mapping, '条件格式公式')
+                        split_column, row_mapping, '条件格式公式', conditional_formatting.sqref)
                     for formula in copied_rule.formula
                 ]
             copied_rules.append(copied_rule)
@@ -677,14 +722,16 @@ def _filter_worksheet(worksheet, group_value, split_column, destination_sheet_na
             copied_validation.sqref = MultiCellRange(translated)
             copied_validation.formula1 = _translate_rule_formula(
                 validation.formula1, worksheet.title, destination_sheet_name,
-                split_column, row_mapping, '数据验证公式')
+                split_column, row_mapping, '数据验证公式', validation.sqref)
             copied_validation.formula2 = _translate_rule_formula(
                 validation.formula2, worksheet.title, destination_sheet_name,
-                split_column, row_mapping, '数据验证公式')
+                split_column, row_mapping, '数据验证公式', validation.sqref)
             kept_validations.append(copied_validation)
     worksheet.data_validations.dataValidation = kept_validations
 
     if auto_filter_ref:
+        if worksheet.auto_filter.filterColumn or worksheet.auto_filter.sortState:
+            raise InputError('筛选范围 %s 含筛选或排序条件，请先清除条件。' % auto_filter_ref)
         worksheet.auto_filter.ref = _translated_output_range(
             auto_filter_ref, split_column, row_mapping)
     if freeze_panes:
@@ -693,31 +740,37 @@ def _filter_worksheet(worksheet, group_value, split_column, destination_sheet_na
         freeze_row, source_freeze_column = coordinate_to_tuple(freeze_coordinate)
         freeze_column = source_freeze_column - (
             1 if source_freeze_column > split_column else 0)
+        destination_freeze_row = 1 + sum(row < freeze_row for row in row_mapping)
         worksheet.freeze_panes = '%s%d' % (
-            get_column_letter(max(1, freeze_column)), freeze_row)
+            get_column_letter(max(1, freeze_column)), destination_freeze_row)
 
-    _update_chart_references(
-        worksheet, destination_sheet_name, split_column, row_mapping)
+    if keep_rows:
+        _update_chart_references(worksheet, destination_sheet_name, split_column, row_mapping)
+    else:
+        worksheet._charts = []
 
 
-def _write_preserved_xlsx(source, filepath, group_value, sheet_configs,
+def _write_preserved_xlsx(source, filepath, group,
                           rename_sheet=False, logger=None):
     workbook = openpyxl.load_workbook(source, data_only=False)
     try:
         for worksheet in list(workbook.worksheets):
-            if worksheet.title not in sheet_configs:
+            if worksheet.title not in group.sheet_plans:
                 workbook.remove(worksheet)
-        only_sheet = next(iter(sheet_configs)) if len(sheet_configs) == 1 else None
-        for sheet_name, split_column_name in sheet_configs.items():
+        only_sheet = next(iter(group.sheet_plans)) if len(group.sheet_plans) == 1 else None
+        for sheet_name, (preview, keep_rows) in group.sheet_plans.items():
             worksheet = workbook[sheet_name]
-            split_column = _split_column_index(worksheet, split_column_name)
-            destination_sheet_name = (sanitize_filename(group_value)
+            destination_sheet_name = (sanitize_filename(group.group_value)
                                       if rename_sheet and only_sheet == sheet_name
                                       else sheet_name)
-            _filter_worksheet(
-                worksheet, group_value, split_column, destination_sheet_name)
+            try:
+                _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name)
+            except InputError as exc:
+                raise InputError('%s / Sheet「%s」：%s' % (source.name, sheet_name, exc))
             if destination_sheet_name != worksheet.title:
                 worksheet.title = destination_sheet_name
+        if workbook.calculation is None:
+            workbook.calculation = CalcProperties()
         workbook.calculation.calcMode = 'auto'
         workbook.calculation.fullCalcOnLoad = True
         workbook.calculation.forceFullCalc = True
@@ -730,23 +783,17 @@ def _write_preserved_xlsx(source, filepath, group_value, sheet_configs,
 def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
     source = Path(request.source)
     output_dir = Path(request.output_dir)
-    if not source.is_file():
-        raise InputError('输入文件不存在: %s' % source)
     if not request.sheet_configs:
         raise InputError('至少需要一个 --sheet Sheet名=拆分列 配置')
-    if output_dir.exists():
+    if output_dir.exists() or output_dir.is_symlink():
         raise InputError('输出目录已存在，请指定一个新目录: %s' % output_dir)
     try:
-        _check_unsupported_package_features(source)
-        if source.suffix.lower() == '.xlsx':
-            preflight = openpyxl.load_workbook(source, data_only=False, read_only=True)
-            try:
-                _check_formula_safety(preflight, request.sheet_configs)
-            finally:
-                preflight.close()
-        groups = split_tables(source, request.sheet_configs, request.rename_sheet, logger)
+        validate_split_source(source)
+        groups = split_tables(source, request.sheet_configs, request.rename_sheet,
+                              logger, row_layouts=request.row_layouts)
         if not groups:
-            raise InputError('拆分列没有可输出的非空分组')
+            raise InputError('%s 的拆分列没有可输出的非空分组，请检查明细起点和拆分列。'
+                             % source.name)
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
                 prefix=output_dir.name + '-', dir=str(output_dir.parent)) as temporary_name:
@@ -754,20 +801,28 @@ def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
             names = []
             for safe_value, sheets in groups.items():
                 filename = safe_value + '.xlsx'
+                temporary_file = temporary_dir / filename
                 if source.suffix.lower() == '.xlsx':
                     _write_preserved_xlsx(
-                        source, str(temporary_dir / filename), sheets.group_value,
-                        request.sheet_configs, request.rename_sheet, logger)
+                        source, temporary_file, sheets, request.rename_sheet, logger)
                 else:
                     output_sheets = sheets
                     if request.rename_sheet and len(request.sheet_configs) == 1:
                         only_sheet = next(iter(request.sheet_configs))
                         output_sheets = OrderedDict([(safe_value, sheets[only_sheet])])
-                    write_xlsx(str(temporary_dir / filename), output_sheets, logger)
+                    write_xlsx(temporary_file, output_sheets, logger, literal_text=True)
+                with zipfile.ZipFile(temporary_file) as package:
+                    if package.testzip() is not None:
+                        raise ProcessingError('输出文件 %s 的内部结构校验失败' % filename)
+                checked = openpyxl.load_workbook(temporary_file, read_only=True)
+                checked.close()
                 names.append(filename)
+            if output_dir.exists() or output_dir.is_symlink():
+                raise InputError('输出目录已存在，请指定一个新目录: %s' % output_dir)
             temporary_dir.replace(output_dir)
         return SplitRunResult([output_dir / filename for filename in names])
-    except InputError:
+    except (InputError, ProcessingError):
         raise
     except Exception as exc:
-        raise ProcessingError('拆分失败: %s' % exc)
+        raise ProcessingError('拆分 %s 失败: %s。请检查输出目录权限及工作簿对象。'
+                              % (source.name, exc))
