@@ -1,9 +1,16 @@
-# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.3
+# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.4
 
 [![AI Vibe-Coding](https://img.shields.io/badge/AI_Vibe--Coding-🤖-purple)](https://github.com/OrangeMoon-hub/Excel_combiner)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Data integrity tests](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml/badge.svg)](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml)
+
+## 1.7.4 保留拆分依据列与结果目录（本地候选）
+
+- 拆分配置可勾选「保留拆分依据列」。默认删除该列，勾选后分组规则照旧，结果各列保持源列位置。CLI 等价选项为 `--keep-split-column`。
+- GUI 在源文件旁生成「源文件名_拆分结果」目录，重名时加 `_2`、`_3` 等编号。CLI 继续使用显式的 `--output-dir`。
+
+见 [v1.7.4 PRD](docs/prd/v1.7.4.md)。
 
 ## 1.7.3 拆分遇到跨 Sheet 公式（本地候选）
 

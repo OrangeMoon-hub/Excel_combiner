@@ -37,6 +37,7 @@ class SplitRequest:
     row_layouts: Dict[str, RowLayout] = field(default_factory=dict)
     retained_sheets: Sequence[str] = ()
     cross_sheet_values: bool = False
+    keep_split_column: bool = False
 
 
 @dataclass

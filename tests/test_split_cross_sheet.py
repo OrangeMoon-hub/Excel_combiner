@@ -147,3 +147,27 @@ class SplitCrossSheetTests(unittest.TestCase):
         self.add_caches({'C2': ('n', 20), 'C3': ('n', 80), 'C4': ('n', 100),
                          'D2': ('n', 2)})
         self.assert_safe_failure(self.run_cli('--cross-sheet-values'), 'D2', '动态引用')
+
+    def test_cross_sheet_formula_in_kept_group_column_uses_v173_policy(self):
+        for row in (2, 3, 4):
+            self.detail[f'A{row}'] = "='查找 参数'!A%d" % (3 if row == 3 else 2)
+        self.workbook.save(self.source)
+        self.assert_safe_failure(self.run_cli('--keep-split-column', '--cross-sheet-values'),
+                                 'A2', '缺少公式缓存')
+        self.add_caches({f'A{row}': ('str', value) for row, value in ((2, '小'), (3, '大'), (4, '小'))})
+        self.add_caches({'C2': ('n', 20), 'C3': ('n', 80), 'C4': ('n', 100)})
+        result = self.run_cli('--keep-split-column', '--retain-sheet', '查找 参数')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        book = openpyxl.load_workbook(self.output / '小.xlsx')
+        self.addCleanup(book.close)
+        self.assertEqual(book['明细']['A3'].value, "='查找 参数'!A2")
+        self.assertEqual(book['明细']['C3'].value, "=B3*'查找 参数'!$B$3")
+        self.assertEqual(book['明细']['D3'].value, '=B3*3')
+
+        self.output = self.folder / 'values'
+        result = self.run_cli('--keep-split-column', '--cross-sheet-values')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        book = openpyxl.load_workbook(self.output / '小.xlsx')
+        self.addCleanup(book.close)
+        self.assertEqual(book.sheetnames, ['明细'])
+        self.assertEqual(tuple(cell.value for cell in book.active[3]), ('小', 5, 100, '=B3*3'))

@@ -86,6 +86,8 @@ def build_parser():
                        help='原样保留依赖 Sheet 到每个结果；可重复指定')
     split.add_argument('--cross-sheet-values', action='store_true',
                        help='明确授权跨 Sheet 公式取上次保存的结果成为固定值，可能是旧值')
+    split.add_argument('--keep-split-column', action='store_true',
+                       help='保留拆分依据列及其原列位置（默认删除）')
     return parser
 
 
@@ -111,6 +113,7 @@ def main(arguments=None):
             row_layouts=_read_split_row_layout(args.row_layout),
             retained_sheets=tuple(args.retain_sheet),
             cross_sheet_values=args.cross_sheet_values,
+            keep_split_column=args.keep_split_column,
         ), logger=print)
         print('拆分完成: %d 个文件，输出目录: %s' %
               (len(result.output_files), args.output_dir))

@@ -216,6 +216,67 @@ class SplitRowLayoutTests(unittest.TestCase):
         self.assertIn('C5:C6', result.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_keep_split_column_keeps_prefix_and_objects_at_original_columns(self):
+        workbook = openpyxl.Workbook()
+        sheet = workbook.active
+        sheet.title = '报送'
+        for row in [['标题'], [None, '单位示例', 40, '=C2*2'],
+                    ['编号', '部门', '金额', '核对'],
+                    ['01', '甲', 10, '=IF(B4="甲",C4*2,0)'],
+                    ['02', '乙', 20, '=C5'],
+                    ['03', '甲', 30, '=IF(B6="甲",C6*2,0)']]:
+            sheet.append(row)
+        sheet.merge_cells('A1:D1')
+        sheet.freeze_panes = 'C4'
+        sheet.column_dimensions.group('B', 'C', outline_level=1)
+        sheet.add_table(Table(displayName='Amounts', ref='A3:D6'))
+        sheet.conditional_formatting.add('B4:B6', FormulaRule(formula=['$B$2="单位示例"']))
+        validation = DataValidation(type='list', formula1='"甲,乙"')
+        validation.add('B4:B6')
+        sheet.add_data_validation(validation)
+        chart = BarChart()
+        chart.add_data(Reference(sheet, min_col=3, min_row=3, max_row=6), titles_from_data=True)
+        chart.set_categories(Reference(sheet, min_col=2, min_row=4, max_row=6))
+        sheet.add_chart(chart, 'F2')
+        workbook.save(self.source)
+        workbook.close()
+        self.layout.write_text(json.dumps({'报送': {'header_row': 3}}), encoding='utf-8')
+        original = self.source.read_bytes()
+
+        result = self.run_cli('--sheet', '报送=部门', '--row-layout', str(self.layout),
+                              '--keep-split-column')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.source.read_bytes(), original)
+        workbook = openpyxl.load_workbook(self.output / '甲.xlsx')
+        self.addCleanup(workbook.close)
+        sheet = workbook['报送']
+        self.assertIn('A1:D1', sheet.merged_cells)
+        self.assertEqual(sheet['B2'].value, '单位示例')
+        self.assertEqual(sheet['D2'].value, '=C2*2')
+        self.assertEqual(tuple(cell.value for cell in sheet[3]), ('编号', '部门', '金额', '核对'))
+        self.assertEqual(tuple(cell.value for cell in sheet[5]), ('03', '甲', 30, '=IF(B5="甲",C5*2,0)'))
+        self.assertEqual(sheet.freeze_panes, 'C4')
+        self.assertEqual((sheet.column_dimensions['B'].min, sheet.column_dimensions['B'].max), (2, 3))
+        self.assertEqual(sheet.tables['Amounts'].ref, 'A3:D5')
+        self.assertEqual(sheet.tables['Amounts'].autoFilter.ref, 'A3:D5')
+        self.assertEqual([col.name for col in sheet.tables['Amounts'].tableColumns],
+                         ['编号', '部门', '金额', '核对'])
+        self.assertEqual(str(next(iter(sheet.conditional_formatting)).sqref), 'B4:B5')
+        self.assertEqual(str(sheet.data_validations.dataValidation[0].sqref), 'B4:B5')
+        self.assertEqual(sheet._charts[0].series[0].val.numRef.f, "'报送'!C4:C5")
+        self.assertEqual(sheet._charts[0].series[0].cat.numRef.f, "'报送'!B4:B5")
+
+    def test_keep_split_column_in_csv_preserves_leading_zero_and_explicit_output(self):
+        self.source = self.directory / 'source.csv'
+        self.source.write_text('编号,地区,值\n001,甲,005\n002,乙,006\n', encoding='utf-8')
+        result = self.run_cli('--sheet', 'Sheet1=地区', '--keep-split-column')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.name for path in self.output.glob('*.xlsx')}, {'甲.xlsx', '乙.xlsx'})
+        workbook = openpyxl.load_workbook(self.output / '甲.xlsx')
+        self.addCleanup(workbook.close)
+        self.assertEqual(list(workbook.active.values), [('编号', '地区', '值'), ('001', '甲', '005')])
+
     def test_invalid_layouts_and_column_names_leave_output_untouched(self):
         self.make_source()
         configurations = [

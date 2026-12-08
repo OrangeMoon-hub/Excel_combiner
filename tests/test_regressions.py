@@ -511,19 +511,30 @@ class DuplicateColumnTests(FileTestCase):
 
 
 class SplitGroupingTests(FileTestCase):
+    def test_gui_split_directory_uses_source_stem_and_avoids_existing_names(self):
+        source = self.folder / '月报.修订.xlsx'
+        first = self.folder / '月报.修订_拆分结果'
+        self.assertEqual(split._available_split_directory(source), first)
+        first.mkdir()
+        (first.with_name(first.name + '_2')).write_text('已有文件', encoding='utf-8')
+        self.assertEqual(split._available_split_directory(source),
+                         first.with_name(first.name + '_3'))
+        self.assertEqual(split._available_split_directory(self.folder / '另一张.csv'),
+                         self.folder / '另一张_拆分结果')
+
     def test_gui_split_finishes_with_strict_gbk_stdout(self):
         source = Path(self.workbook('source.xlsx', {
             '数据': [['组别', '编号'], ['甲🧪', '001']],
         }))
         original = source.read_bytes()
-        output = self.folder / '拆分输出' / '甲🧪.xlsx'
+        output = self.folder / 'source_拆分结果' / '甲🧪.xlsx'
         encoded = io.BytesIO()
         with io.TextIOWrapper(encoded, encoding='gbk', errors='strict') as stdout:
             with redirect_stdout(stdout), patch.object(split.os, 'getcwd', return_value=str(self.folder)), \
                     patch.object(split.tk, 'Tk') as root, \
                     patch.object(split, '_select_file_dialog', return_value=source.name), \
                     patch.object(split, '_configure_split_dialog',
-                                 return_value=({'数据': '组别'}, False, {}, (), False)), \
+                                 return_value=({'数据': '组别'}, False, {}, (), False, False)), \
                     patch.object(split.messagebox, 'showinfo') as completed, \
                     patch.object(split.messagebox, 'showerror') as failed:
                 root.return_value.winfo_screenwidth.return_value = 800

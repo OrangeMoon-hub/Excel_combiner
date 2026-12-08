@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-大表拆分工具 v1.7.3 — 按指定列值将大表拆分为多个小表。
+大表拆分工具 v1.7.4 — 按指定列值将大表拆分为多个小表。
 每个 Sheet 独立选择拆分依据列，输出文件名=列值，Sheet名=原始Sheet名。
 使用 openpyxl 生成有效工作簿并调整拆分后的公式引用。独立运行，不依赖合并脚本。
 """
@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from collections import Counter, OrderedDict
 
-APP_VERSION = '1.7.3'
+APP_VERSION = '1.7.4'
 
 try:
     import openpyxl
@@ -233,6 +233,8 @@ def log(msg):
     ts = time.strftime('%H:%M:%S')
     line = f'[{ts}] {msg}'
     _log_lines.append(line)
+    if sys.stdout is None:
+        return
     try:
         print(line, flush=True)
     except UnicodeEncodeError as exc:
@@ -554,6 +556,10 @@ def _configure_split_dialog(filepath, output_dir, draft):
     rename_check = tk.Checkbutton(
         dlg, variable=rename, text='以分组值重命名 Sheet（仅参与一个 Sheet 时可用）')
     rename_check.pack(padx=14, anchor=tk.W)
+    keep_split_column = tk.BooleanVar(value=draft.get('keep_split_column', False))
+    keep_check = tk.Checkbutton(
+        dlg, variable=keep_split_column, text='保留拆分依据列')
+    keep_check.pack(padx=14, anchor=tk.W)
     tk.Label(dlg, text='输出目录：%s' % output_dir, wraplength=610, justify=tk.LEFT
              ).pack(padx=14, anchor=tk.W)
     forms = {}
@@ -581,7 +587,8 @@ def _configure_split_dialog(filepath, output_dir, draft):
                     preview = form.selection()
                 except InputError:
                     continue
-                targets = _split_core.split_dependency_targets(form.rows, preview, references)
+                targets = _split_core.split_dependency_targets(
+                    form.rows, preview, references, keep_split_column=keep_split_column.get())
             else:
                 continue
             if not targets:
@@ -646,7 +653,8 @@ def _configure_split_dialog(filepath, output_dir, draft):
 
     def save_draft():
         draft.update(sheets={name: form.save() for name, form in forms.items()},
-                     rename=rename.get(), cross_values=cross_values.get())
+                     rename=rename.get(), cross_values=cross_values.get(),
+                     keep_split_column=keep_split_column.get())
 
     def go_back():
         save_draft()
@@ -672,7 +680,8 @@ def _configure_split_dialog(filepath, output_dir, draft):
         if refresh_dependencies():
             return
         save_draft()
-        result['value'] = (configs, rename.get(), layouts, retained_names(), cross_values.get())
+        result['value'] = (configs, rename.get(), layouts, retained_names(), cross_values.get(),
+                           keep_split_column.get())
         dlg.destroy()
 
     buttons = tk.Frame(dlg)
@@ -680,6 +689,7 @@ def _configure_split_dialog(filepath, output_dir, draft):
     tk.Button(buttons, text='← 上一步', command=go_back).pack(side=tk.LEFT, padx=5)
     tk.Button(buttons, text='取消', command=dlg.destroy).pack(side=tk.LEFT, padx=5)
     tk.Button(buttons, text='开始拆分', command=start_split).pack(side=tk.LEFT, padx=5)
+    keep_check.configure(command=refresh_dependencies)
     refresh_checked()
     dlg.wait_window()
     return result['value']
@@ -857,12 +867,13 @@ def write_xlsx(filepath, sheets_data):
 #  主流程
 # ══════════════════════════════════════════════════════════════════
 
-def _available_split_directory(work_dir):
-    base = Path(work_dir) / '拆分输出'
+def _available_split_directory(filepath):
+    source = Path(filepath)
+    base = source.with_name(source.stem + '_拆分结果')
     output = base
     counter = 2
     while output.exists() or output.is_symlink():
-        output = base.with_name('拆分输出_%d' % counter)
+        output = base.with_name('%s_%d' % (base.name, counter))
         counter += 1
     return output
 
@@ -905,7 +916,7 @@ def main():
             return
         log(f'选择大表: {selected_file}')
         filepath = os.path.join(work_dir, selected_file)
-        output_dir = _available_split_directory(work_dir)
+        output_dir = _available_split_directory(filepath)
         dialog_result = _configure_split_dialog(
             filepath, output_dir, drafts.setdefault(filepath, {}))
         if dialog_result is None:
@@ -916,9 +927,11 @@ def main():
             break
         log('用户返回上一步')
 
-    sheet_configs, rename_sheet, row_layouts, retained_sheets, cross_sheet_values = dialog_result
+    (sheet_configs, rename_sheet, row_layouts, retained_sheets,
+     cross_sheet_values, keep_split_column) = dialog_result
     log(f'拆分配置: {sheet_configs}, 重命名Sheet: {rename_sheet}')
     log(f'输出目录: {output_dir.name}/')
+    log('保留拆分依据列：%s' % ('是' if keep_split_column else '否'))
 
     # 拆分与写出使用同一核心流程；先在临时目录完成，成功后再原子落盘。
     try:
@@ -930,6 +943,7 @@ def main():
             row_layouts=row_layouts,
             retained_sheets=retained_sheets,
             cross_sheet_values=cross_sheet_values,
+            keep_split_column=keep_split_column,
         ), logger=log)
     except Exception as exc:
         messagebox.showerror('拆分失败', str(exc))
@@ -984,9 +998,8 @@ if __name__ == '__main__':
             messagebox.showerror('程序错误', f'程序运行出错：\n{str(e)}\n\n详情已写入 错误日志_拆分.txt')
         except Exception:
             pass
-        input('\n按回车键退出...')
-    else:
+    if sys.stdin is not None and sys.stdin.isatty():
         try:
             input('\n按回车键退出...')
-        except Exception:
+        except (EOFError, OSError, RuntimeError):
             pass
