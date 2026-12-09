@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-大表拆分工具 v1.7.4 — 按指定列值将大表拆分为多个小表。
+大表拆分工具 v1.7.5 — 按指定列值将大表拆分为多个小表。
 每个 Sheet 独立选择拆分依据列，输出文件名=列值，Sheet名=原始Sheet名。
 使用 openpyxl 生成有效工作簿并调整拆分后的公式引用。独立运行，不依赖合并脚本。
 """
@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 from collections import Counter, OrderedDict
 
-APP_VERSION = '1.7.4'
+APP_VERSION = '1.7.5'
 
 try:
     import openpyxl
@@ -300,19 +300,14 @@ def _select_file_dialog(files):
     result = {'value': None}
 
     dlg = tk.Toplevel(_root)
+    dlg.withdraw()
     dlg.title('选择大表文件')
     dlg.resizable(False, True)
     dlg.transient(_root)
-    dlg.grab_set()
     try:
         dlg.attributes('-topmost', True)
     except Exception:
         pass
-    try:
-        rx, ry = _root.winfo_x(), _root.winfo_y()
-    except Exception:
-        rx, ry = 100, 100
-    dlg.geometry('+%d+%d' % (rx + 80, ry + 80))
 
     tk.Label(dlg, text='选择大表文件', font=(_dialog_font()[0], 12, 'bold')
              ).pack(padx=20, pady=15)
@@ -348,6 +343,8 @@ def _select_file_dialog(files):
               bg='#2e86c1', fg='white', font=(_dialog_font()[0], 10, 'bold')
               ).pack()
 
+    _show_centered(dlg)
+    dlg.grab_set()
     try:
         dlg.focus_force()
     except Exception:
@@ -495,7 +492,9 @@ class _SplitSheetForm:
         if self.column.get():
             selected = self.selection()
             detail = ('首笔明细第 %d 行，分组值：%s' %
-                      (selected.first_record_row, selected.first_group or '空白（将跳过）')
+                      (selected.first_record_row,
+                       '缺少公式缓存（请重算并保存）' if selected.first_group is None
+                       else selected.first_group or '空白（写入异常记录）')
                       if selected.first_record_row else '此明细范围没有记录')
         elif self._lost_column:
             detail = '原拆分列「%s」已缺失或重名，请重选。' % self._lost_column
@@ -532,9 +531,9 @@ def _configure_split_dialog(filepath, output_dir, draft):
                   for _, _, targets in references for target in targets}
     result = {'value': None}
     dlg = tk.Toplevel(_root)
+    dlg.withdraw()
     dlg.title('Sheet 拆分配置')
     dlg.transient(_root)
-    dlg.grab_set()
     dlg.minsize(540, 340)
     tk.Label(dlg, text='勾选参与拆分的 Sheet，再确认表头、明细起点和拆分列。',
              font=(_dialog_font()[0], 10)).pack(padx=14, pady=8)
@@ -562,6 +561,9 @@ def _configure_split_dialog(filepath, output_dir, draft):
     keep_check.pack(padx=14, anchor=tk.W)
     tk.Label(dlg, text='输出目录：%s' % output_dir, wraplength=610, justify=tk.LEFT
              ).pack(padx=14, anchor=tk.W)
+    tk.Label(dlg, text='每组生成一份 .xlsx，文件名用分组值。例如「华东」生成华东.xlsx。'
+                      '不允许的字符换成下划线，重名时加 _2、_3。',
+             wraplength=610, justify=tk.LEFT).pack(padx=14, anchor=tk.W)
     forms = {}
     cross_values = tk.BooleanVar(value=draft.get('cross_values', False))
     formula_panel = tk.LabelFrame(dlg, text='跨 Sheet 公式')
@@ -691,6 +693,8 @@ def _configure_split_dialog(filepath, output_dir, draft):
     tk.Button(buttons, text='开始拆分', command=start_split).pack(side=tk.LEFT, padx=5)
     keep_check.configure(command=refresh_dependencies)
     refresh_checked()
+    _show_centered(dlg)
+    dlg.grab_set()
     dlg.wait_window()
     return result['value']
 
@@ -846,6 +850,7 @@ def split_tables(filepath, sheet_configs, rename_sheet=False):
 # ══════════════════════════════════════════════════════════════════
 # GUI 只收集拆分配置和展示结果；实际读取、分组、公式移动与写出共享核心。
 from excel_combiner import split_core as _split_core
+from excel_combiner.split_window import show_centered as _show_centered
 from excel_combiner.errors import InputError
 from excel_combiner.models import RowLayout, SplitRequest
 
@@ -965,6 +970,9 @@ def main():
     for sn, col in sheet_configs.items():
         info_lines.append(f'  • {sn} → 按「{col}」拆分')
     info_lines.append(f'生成文件: {success_count} 个')
+    info_lines.append(f'正常明细: {run_result.normal_rows} 行，异常明细: {run_result.exception_rows} 行')
+    if run_result.exception_file:
+        info_lines.append(f'异常记录: {run_result.exception_file.name}')
     info_lines.append(f'输出目录: {os.path.basename(output_dir)}/')
     info_lines.append(f'日志文件: 拆分日志.txt')
 

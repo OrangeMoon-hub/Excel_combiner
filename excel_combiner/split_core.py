@@ -9,8 +9,10 @@ from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
+from xml.etree import ElementTree
 
 import openpyxl
+from openpyxl.comments import Comment
 from openpyxl.formula import Tokenizer
 from openpyxl.formula.tokenizer import TokenizerError
 from openpyxl.utils import (column_index_from_string, coordinate_to_tuple,
@@ -23,6 +25,8 @@ from .models import RowLayout, SplitRequest, SplitRunResult
 
 
 Logger = Optional[Callable[[str], None]]
+EXCEPTION_STEM = '异常记录_拆分依据为空'
+_SHEET_XML = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 
 
 def _emit(logger: Logger, message: str) -> None:
@@ -51,10 +55,33 @@ class SplitGroup(dict):
         self.sheet_plans = {}
 
 
+class SplitPlan(dict):
+    def __init__(self):
+        super().__init__()
+        self.exception_sheets = {}
+        self.normal_rows = 0
+
+
 def read_csv(filepath):
     with open(filepath, 'r', encoding='utf-8-sig') as source:
         rows = list(csv.reader(source))
     return {'Sheet1': rows} if rows else {}
+
+
+def _empty_text_cache_coordinates(workbook, worksheet):
+    # Excel writes an empty string result as t="str" with an explicitly empty <v>.
+    # openpyxl's data-only view also returns None for a missing <v>.
+    result = set()
+    with workbook._archive.open(worksheet._worksheet_path) as xml:
+        for _, element in ElementTree.iterparse(xml):
+            if element.tag == _SHEET_XML + 'c' and element.get('t') == 'str':
+                value = element.find(_SHEET_XML + 'v')
+                if (element.find(_SHEET_XML + 'f') is not None
+                        and value is not None and not value.text):
+                    result.add(element.get('r'))
+            elif element.tag == _SHEET_XML + 'row':
+                element.clear()
+    return result
 
 
 def read_xlsx(filepath):
@@ -65,16 +92,23 @@ def read_xlsx(filepath):
         for worksheet in formula_wb.worksheets:
             value_ws = value_wb[worksheet.title]
             sheet_data = []
+            empty_text_cache = None
             for cells, cached in zip(worksheet.iter_rows(), value_ws.iter_rows()):
                 row_values = []
                 for cell, cached_cell in zip(cells, cached):
                     value = cell.value
                     if cell.data_type == 'f':
+                        cached_value = cached_cell.value
+                        if cached_value is None and cached_cell.data_type == 'str':
+                            if empty_text_cache is None:
+                                empty_text_cache = _empty_text_cache_coordinates(value_wb, value_ws)
+                            if cell.coordinate in empty_text_cache:
+                                cached_value = ''
                         value = FormulaCell(
                             formula=value if str(value).startswith('=') else '=' + str(value),
                             origin=cell.coordinate,
                             sheet_name=worksheet.title,
-                            cached_value=cached_cell.value,
+                            cached_value=cached_value,
                             cached_type=cached_cell.data_type,
                         )
                     elif value is None:
@@ -231,7 +265,8 @@ class SplitSheetPreview:
 
 
 def _has_data(row):
-    return any(value not in ('', None) for value in row)
+    return any(value not in ('', None) and (not isinstance(value, str) or value.strip())
+               for value in row)
 
 
 def _group_value(row, column):
@@ -267,6 +302,10 @@ def inspect_split_sheet(filepath, sheet_name, rows, layout=RowLayout(), split_na
     first = next((number for number in range(start, len(rows) + 1)
                   if _has_data(rows[number - 1])), None)
     group = _group_value(rows[first - 1], column) if first and column else None
+    if first and column and column <= len(rows[first - 1]):
+        field = rows[first - 1][column - 1]
+        if isinstance(field, FormulaCell) and field.cached_value is None:
+            group = None
     return SplitSheetPreview(header, start, headers, column, first, group)
 
 
@@ -289,7 +328,7 @@ def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None, *, ro
     plans = {}
     sheet_groups = {}
     group_values = {}
-    total_rows = 0
+    result = SplitPlan()
     for sheet_name, split_name in sheet_configs.items():
         if sheet_name not in all_sheets:
             raise InputError('%s 中没有 Sheet「%s」，请更正参与 Sheet。' % (filename, sheet_name))
@@ -298,7 +337,7 @@ def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None, *, ro
                                       layouts.get(sheet_name, RowLayout()), split_name)
         plans[sheet_name] = preview
         sheet_groups[sheet_name] = {}
-        skipped = 0
+        exceptional = []
         for number in range(preview.data_start_row, len(rows) + 1):
             row = rows[number - 1]
             if not _has_data(row):
@@ -307,25 +346,26 @@ def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None, *, ro
             if not value:
                 column = preview.split_column - 1
                 field = row[column] if column < len(row) else None
-                if (keep_split_column and isinstance(field, FormulaCell)
-                        and field.cached_value is None and _cross_sheet_targets(field.formula, sheet_name)):
+                if isinstance(field, FormulaCell) and field.cached_value is None:
                     raise InputError('%s / Sheet「%s」的拆分依据 %s 缺少公式缓存，无法分组。'
                                      '请在 Excel 重算并保存来源文件。'
                                      % (filename, sheet_name, field.origin))
-                skipped += 1
-                _emit(logger, '  %s / Sheet「%s」第 %d 行：拆分值为空，已跳过'
+                if not _has_data(row[:column]) and not _has_data(row[column + 1:]):
+                    continue
+                exceptional.append(number)
+                _emit(logger, '  %s / Sheet「%s」第 %d 行：拆分依据为空，已列入异常记录'
                       % (filename, sheet_name, number))
                 continue
             sheet_groups[sheet_name].setdefault(value, []).append(number)
             group_values[value] = None
         count = sum(map(len, sheet_groups[sheet_name].values()))
-        total_rows += count
-        _emit(logger, '  Sheet「%s」: 表头第 %d 行，明细从第 %d 行，%d 行%s' % (
-            sheet_name, preview.header_row, preview.data_start_row, count,
-            '，跳过 %d 个空值' % skipped if skipped else ''))
+        result.normal_rows += count
+        if exceptional:
+            result.exception_sheets[sheet_name] = (preview, exceptional, rows)
+        _emit(logger, '  Sheet「%s」: 表头第 %d 行，明细从第 %d 行，正常 %d 行，异常 %d 行' % (
+            sheet_name, preview.header_row, preview.data_start_row, count, len(exceptional)))
 
-    result = {}
-    used_filenames = set()
+    used_filenames = {EXCEPTION_STEM.casefold()} if result.exception_sheets else set()
     for value in group_values:
         base = sanitize_filename(value)
         safe_value = base
@@ -350,7 +390,9 @@ def split_tables(filepath, sheet_configs, rename_sheet=False, logger=None, *, ro
                 for number in retained
             ]
         result[safe_value] = group
-    _emit(logger, '拆分分组统计: 共 %d 行，%d 个非空分组' % (total_rows, len(result)))
+    _emit(logger, '拆分分组统计：正常 %d 行，异常 %d 行，%d 个非空分组'
+          % (result.normal_rows, sum(len(rows) for _, rows, _ in result.exception_sheets.values()),
+             len(result)))
     return result
 
 
@@ -751,12 +793,7 @@ def _filter_worksheet(worksheet, preview, keep_rows, destination_sheet_name, *,
     for destination_row, destination_column, formula in formulas:
         worksheet.cell(destination_row, destination_column).value = formula
     for destination_row, destination_column, cache in fixed_values:
-        cell = worksheet.cell(destination_row, destination_column)
-        cell.value = cache.cached_value
-        if cache.cached_type in ('s', 'inlineStr', 'str'):
-            cell.data_type = 's'
-        elif cache.cached_type == 'e':
-            cell.data_type = 'e'
+        _write_cached_value(worksheet.cell(destination_row, destination_column), cache)
 
     _preserve_dimensions(
         worksheet, removed_column, row_mapping,
@@ -939,6 +976,109 @@ def _write_preserved_xlsx(source, filepath, group, rename_sheet=False, logger=No
     _emit(logger, '  已保留源单元格样式、日期格式、表格、图表与冻结窗格')
 
 
+def _write_cached_value(cell, cache):
+    cell.value = cache.cached_value
+    if cache.cached_type in ('s', 'inlineStr', 'str'):
+        cell.data_type = 's'
+    elif cache.cached_type == 'e':
+        cell.data_type = 'e'
+
+
+def _write_exception_cell(cell, original, extracted, sheet_name, row_mapping,
+                          request, retained, is_basis_cell, logger):
+    if original.data_type != 'f':
+        cell.value = original.value
+        cell.data_type = original.data_type
+        return
+    location = '%s / Sheet「%s」%s' % (Path(request.source).name, sheet_name, original.coordinate)
+    if request.cross_sheet_values and _cross_sheet_targets(original.value, sheet_name):
+        if not isinstance(extracted, FormulaCell) or extracted.cached_value is None:
+            raise InputError('%s 没有可用的来源公式缓存。请在 Excel 重算并保存后重试。' % location)
+        _write_cached_value(cell, extracted)
+        _emit(logger, '  %s：异常记录内已按值拆分，使用上次保存的结果，可能是旧值。' % location)
+        return
+    try:
+        cell.value = _translate_preserved_formula(
+            original.value, sheet_name, sheet_name, None, row_mapping, retained)
+    except InputError as exc:
+        formula = original.value if isinstance(original.value, str) else getattr(
+            original.value, 'text', '[数据表公式]')
+        if is_basis_cell:
+            cell.comment = Comment('来源坐标 %s\n公式文本：%s\n%s' %
+                                   (original.coordinate, formula, exc), 'Excel Combiner')
+            _emit(logger, '  %s：空依据列保留为空，原公式文本写入批注。%s' % (location, exc))
+        else:
+            cell.value = formula
+            cell.data_type = 's'
+            _emit(logger, '  %s：异常记录内保留原公式文本，未执行。%s' % (location, exc))
+
+
+def _write_exception_report(source, filepath, exception_sheets, request, logger):
+    source_book = openpyxl.load_workbook(source) if source.suffix.lower() == '.xlsx' else None
+    report = source_book if request.retained_sheets else openpyxl.Workbook()
+    try:
+        originals = {name: source_book[name] for name in exception_sheets} if source_book else {}
+        if request.retained_sheets:
+            _check_retained_dependencies(report, request.retained_sheets)
+            for name in list(report.sheetnames):
+                if name not in request.retained_sheets:
+                    report.remove(report[name])
+        else:
+            report.remove(report.active)
+        retained = {name.casefold() for name in request.retained_sheets}
+        for sheet_name, (preview, records, rows) in exception_sheets.items():
+            sheet = report.create_sheet(sheet_name)
+            row_mapping = {number: number for number in range(1, preview.data_start_row)}
+            row_mapping.update(zip(records, range(preview.data_start_row,
+                                                  preview.data_start_row + len(records))))
+            trace_column = max(len(rows[number - 1]) for number in row_mapping) + 1
+            if trace_column > 16384:
+                raise InputError('Sheet「%s」已用满 Excel 列，无法追加来源行号。' % sheet_name)
+            trace_title = '来源行号'
+            number = 2
+            while trace_title in preview.headers:
+                trace_title = '来源行号_%d' % number
+                number += 1
+            original_sheet = originals.get(sheet_name)
+            for source_row, destination_row in row_mapping.items():
+                for column, extracted in enumerate(rows[source_row - 1], 1):
+                    cell = sheet.cell(destination_row, column)
+                    if original_sheet is None:
+                        if extracted not in ('', None):
+                            cell.value = extracted
+                            cell.data_type = 's'
+                        continue
+                    original = original_sheet.cell(source_row, column)
+                    if original.value is None:
+                        continue
+                    cell.number_format = original.number_format
+                    _write_exception_cell(
+                        cell, original, extracted, sheet_name, row_mapping, request, retained,
+                        source_row >= preview.data_start_row and column == preview.split_column,
+                        logger)
+                if source_row >= preview.data_start_row:
+                    sheet.cell(destination_row, trace_column, source_row)
+            sheet.cell(preview.header_row, trace_column, trace_title)
+        if report.calculation is None:
+            report.calculation = CalcProperties()
+        report.calculation.calcMode = 'auto'
+        report.calculation.fullCalcOnLoad = True
+        report.calculation.forceFullCalc = True
+        report.save(filepath)
+    finally:
+        report.close()
+        if source_book is not None and source_book is not report:
+            source_book.close()
+
+
+def _validate_output_workbook(path):
+    with zipfile.ZipFile(path) as package:
+        if package.testzip() is not None:
+            raise ProcessingError('输出文件 %s 的内部结构校验失败' % path.name)
+    checked = openpyxl.load_workbook(path, read_only=True)
+    checked.close()
+
+
 def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
     source = Path(request.source)
     output_dir = Path(request.output_dir)
@@ -957,8 +1097,8 @@ def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
         groups = split_tables(source, request.sheet_configs, request.rename_sheet,
                               logger, row_layouts=request.row_layouts,
                               keep_split_column=request.keep_split_column)
-        if not groups:
-            raise InputError('%s 的拆分列没有可输出的非空分组，请检查明细起点和拆分列。'
+        if not groups and not groups.exception_sheets:
+            raise InputError('%s 没有可输出的明细，请检查明细起点和拆分列。'
                              % source.name)
         output_dir.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
@@ -980,16 +1120,22 @@ def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
                         only_sheet = next(iter(request.sheet_configs))
                         output_sheets = OrderedDict([(safe_value, sheets[only_sheet])])
                     write_xlsx(temporary_file, output_sheets, logger, literal_text=True)
-                with zipfile.ZipFile(temporary_file) as package:
-                    if package.testzip() is not None:
-                        raise ProcessingError('输出文件 %s 的内部结构校验失败' % filename)
-                checked = openpyxl.load_workbook(temporary_file, read_only=True)
-                checked.close()
+                _validate_output_workbook(temporary_file)
+                names.append(filename)
+            exception_file = None
+            if groups.exception_sheets:
+                filename = EXCEPTION_STEM + '.xlsx'
+                _write_exception_report(source, temporary_dir / filename, groups.exception_sheets,
+                                        request, logger)
+                _validate_output_workbook(temporary_dir / filename)
+                exception_file = output_dir / filename
                 names.append(filename)
             if output_dir.exists() or output_dir.is_symlink():
                 raise InputError('输出目录已存在，请指定一个新目录: %s' % output_dir)
             temporary_dir.replace(output_dir)
-        return SplitRunResult([output_dir / filename for filename in names])
+        return SplitRunResult(
+            [output_dir / filename for filename in names], groups.normal_rows,
+            sum(len(rows) for _, rows, _ in groups.exception_sheets.values()), exception_file)
     except (InputError, ProcessingError):
         raise
     except Exception as exc:

@@ -348,7 +348,7 @@ class CliTestCase(unittest.TestCase):
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn('Sheet「人员」', completed.stdout)
-        self.assertIn('跳过 1 个空值', completed.stdout)
+        self.assertIn('异常明细: 1 行', completed.stdout)
 
     def test_split_failure_never_prints_completion_message(self):
         source = self.workbook('cross-group-rule.xlsx', {

@@ -43,3 +43,6 @@ class SplitRequest:
 @dataclass
 class SplitRunResult:
     output_files: List[Path] = field(default_factory=list)
+    normal_rows: int = 0
+    exception_rows: int = 0
+    exception_file: Optional[Path] = None

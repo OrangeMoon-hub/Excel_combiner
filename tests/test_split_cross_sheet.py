@@ -171,3 +171,25 @@ class SplitCrossSheetTests(unittest.TestCase):
         self.addCleanup(book.close)
         self.assertEqual(book.sheetnames, ['明细'])
         self.assertEqual(tuple(cell.value for cell in book.active[3]), ('小', 5, 100, '=B3*3'))
+
+    def test_two_detail_sheets_share_one_retained_lookup_in_group_and_exception_book(self):
+        self.detail.append([None, 7, "=B5*'查找 参数'!$B$2"])
+        second = self.workbook.create_sheet('明细二')
+        second.append(['组别', '数量', '计算'])
+        second.append(['甲', 9, "=B2*'查找 参数'!$B$3"])
+        second.append([None, 6, "=B3*'查找 参数'!$B$2"])
+        self.workbook.save(self.source)
+
+        result = self.run_cli('--sheet', '明细二=组别', '--retain-sheet', '查找 参数',
+                              '--keep-split-column')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('正常明细: 4 行，异常明细: 2 行', result.stdout)
+        for filename, expected in (
+                ('甲.xlsx', "=B2*'查找 参数'!$B$3"),
+                ('异常记录_拆分依据为空.xlsx', "=B2*'查找 参数'!$B$2")):
+            book = openpyxl.load_workbook(self.output / filename)
+            self.addCleanup(book.close)
+            self.assertEqual(set(book.sheetnames), {'明细','明细二','查找 参数'})
+            self.assertEqual(book['明细二']['C2'].value, expected)
+            self.assertEqual(book['查找 参数']['B3'].value, 20)

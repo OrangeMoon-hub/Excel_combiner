@@ -68,6 +68,8 @@ class SplitRowLayoutTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), original)
         groups = {}
         for output in self.output.glob('*.xlsx'):
+            if output.name == '异常记录_拆分依据为空.xlsx':
+                continue
             workbook = openpyxl.load_workbook(output)
             self.addCleanup(workbook.close)
             groups[output.stem] = workbook['报送']

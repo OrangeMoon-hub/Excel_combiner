@@ -1,9 +1,13 @@
-# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.4
+# Excel 小表并大表 — 智能合并 & 拆分工具 V1.7.5
 
 [![AI Vibe-Coding](https://img.shields.io/badge/AI_Vibe--Coding-🤖-purple)](https://github.com/OrangeMoon-hub/Excel_combiner)
 [![Python](https://img.shields.io/badge/Python-3.8+-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Data integrity tests](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml/badge.svg)](https://github.com/OrangeMoon-hub/Excel_combiner/actions/workflows/tests.yml)
+
+## 1.7.5 拆分异常记录与窗口（本地候选）
+
+有效明细的拆分依据为空时，记录进入同一个 `异常记录_拆分依据为空.xlsx`。工作簿按来源 Sheet 分页，保留依据列及真实来源行号。拆分完成时显示正常和异常行数。拆分窗口在当前显示器可用区域居中，配置页显示分组文件命名示例。[v1.7.5 PRD](docs/prd/v1.7.5.md)
 
 ## 1.7.4 保留拆分依据列与结果目录（本地候选）
 

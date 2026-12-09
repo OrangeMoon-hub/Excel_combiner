@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Excel 小表并大表工具 v1.7.4 — 将多个结构相似的 Excel 小表按列名匹配合并到大表模板中。
+Excel 小表并大表工具 v1.7.5 — 将多个结构相似的 Excel 小表按列名匹配合并到大表模板中。
 模板和小表优先使用 openpyxl；合并输入公式按最后计算值导入，避免列重排后引用错位。
 """
 
@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 import tkinter as tk
 from tkinter import messagebox, simpledialog
 
-APP_VERSION = '1.7.4'
+APP_VERSION = '1.7.5'
 
 try:
     import openpyxl

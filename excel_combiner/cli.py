@@ -117,6 +117,9 @@ def main(arguments=None):
         ), logger=print)
         print('拆分完成: %d 个文件，输出目录: %s' %
               (len(result.output_files), args.output_dir))
+        print('正常明细: %d 行，异常明细: %d 行' % (result.normal_rows, result.exception_rows))
+        if result.exception_file:
+            print('异常记录: %s' % result.exception_file.name)
         return 0
     except InputError as exc:
         print('输入或配置错误: %s' % exc, file=sys.stderr)
