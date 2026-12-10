@@ -40,6 +40,55 @@ class SplitExceptionsTests(unittest.TestCase):
     def request(self, configs, **options):
         return SplitRequest(self.source, self.destination, configs, **options)
 
+    def cache_formulas(self, caches):
+        with ZipFile(self.source) as original:
+            parts = {name: original.read(name) for name in original.namelist()}
+        part = 'xl/worksheets/sheet1.xml'
+        root = ElementTree.fromstring(parts[part])
+        ns = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+        for coordinate, (kind, value) in caches.items():
+            cell = root.find('.//%sc[@r="%s"]' % (ns, coordinate))
+            cell.set('t', kind)
+            cell.find(ns + 'v').text = value
+        parts[part] = ElementTree.tostring(root)
+        with ZipFile(self.source, 'w') as archive:
+            for name, data in parts.items():
+                archive.writestr(name, data)
+
+    def test_exception_snapshots_keep_blank_basis_and_direct_and_indirect_cached_values(self):
+        self.make_book({'表': [
+            ('编号', '组', '复核', '基数', '间接复核', '无缓存', '布尔', '源错误', '文本'),
+            ('001', '甲', '=D2+1', 10),
+            ('002', '=IF(D3=10,"","甲")', '=D3+1', '=D2', '=C3+1', '=D3*2',
+             '=D3=10', '=1/0', '="=D2"'),
+        ]})
+        self.cache_formulas({'B3': ('str', ''), 'C3': ('n', '11'), 'D3': ('n', '10'),
+                             'E3': ('n', '12'), 'G3': ('b', '1'),
+                             'H3': ('e', '#DIV/0!'), 'I3': ('str', '=D2')})
+        log = []
+
+        result = split_core.run_split(self.request({'表': '组'}, keep_split_column=True),
+                                     logger=log.append)
+
+        self.assertEqual((result.normal_rows, result.exception_rows), (1, 1))
+        book = load_workbook(result.exception_file)
+        self.addCleanup(book.close)
+        sheet = book.active
+        self.assertEqual(tuple(cell.value for cell in sheet[2]),
+                         ('002', None, 11, 10, 12, None, True, '#DIV/0!', '=D2', 3))
+        for column, kind in {'C': 'n', 'D': 'n', 'E': 'n', 'G': 'b', 'H': 'e', 'I': 's'}.items():
+            self.assertEqual(sheet[column + '2'].data_type, kind)
+        for source in ['B3', 'C3', 'D3', 'E3', 'F3', 'G3', 'H3', 'I3']:
+            trace = sheet[source[0] + '2'].comment.text
+            self.assertIn(source, trace)
+            self.assertIn('原公式', trace)
+        self.assertIn('=IF(D3=10,"","甲")', sheet['B2'].comment.text)
+        self.assertIn('缺少', sheet['F2'].comment.text)
+        self.assertTrue(any('F3' in line and '缺少' in line for line in log))
+        normal = load_workbook(self.destination / '甲.xlsx')
+        self.addCleanup(normal.close)
+        self.assertEqual(normal.active['C2'].value, '=D2+1')
+
     def test_mixed_groups_reserve_report_name_and_keep_original_excel_rows_and_types(self):
         day = datetime(2026, 12, 10, 9)
         self.make_book({
@@ -48,6 +97,7 @@ class SplitExceptionsTests(unittest.TestCase):
                   ('b', REPORT[:-5]), (None, '  ')],
             '二': [('编号', '组', '错误'), ('002', None, '#DIV/0!')],
         })
+        self.cache_formulas({'F5': ('n', '10'), 'G5': ('n', '12')})
         original = self.source.read_bytes()
         log = []
         result = split_core.run_split(self.request({'一':'组','二':'组'},
@@ -61,12 +111,13 @@ class SplitExceptionsTests(unittest.TestCase):
         self.assertEqual(book.sheetnames, ['一','二'])
         first = book['一']
         self.assertEqual(tuple(first.iter_rows(min_row=3, max_row=3, values_only=True))[0],
-                         ('001', None, day, False, 5, '=E3*2', '=E3', 5))
-        self.assertEqual(first['G3'].data_type, 's')
+                         ('001', None, day, False, 5, 10, 12, 5))
+        self.assertIn('=E5*2', first['F3'].comment.text)
+        self.assertIn('=E3', first['G3'].comment.text)
         self.assertEqual(first['H2'].value, '来源行号')
         self.assertEqual(book['二']['C2'].data_type, 'e')
         self.assertEqual(book['二']['D2'].value, 2)
-        self.assertTrue(any('G5' in line and '公式文本' in line for line in log))
+        self.assertTrue(any('上次保存' in line for line in log))
 
     def test_exception_only_succeeds_and_normal_only_has_no_report(self):
         self.make_book({'表': [('编号','组'), ('001',None)]})
@@ -115,7 +166,9 @@ class SplitExceptionsTests(unittest.TestCase):
                 self.assertEqual((result.normal_rows, result.exception_rows), (0, 1))
                 book = load_workbook(result.exception_file)
                 try:
-                    self.assertEqual(book.active['B2'].value, '=""')
+                    self.assertIsNone(book.active['B2'].value)
+                    self.assertIn('=""', book.active['B2'].comment.text)
+                    self.assertNotIn('缺少', book.active['B2'].comment.text)
                 finally:
                     book.close()
                 self.destination = self.home / 'missing'

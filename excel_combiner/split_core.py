@@ -984,48 +984,38 @@ def _write_cached_value(cell, cache):
         cell.data_type = 'e'
 
 
-def _write_exception_cell(cell, original, extracted, sheet_name, row_mapping,
-                          request, retained, is_basis_cell, logger):
+def _write_exception_cell(cell, original, extracted, source, sheet_name, logger):
     if original.data_type != 'f':
         cell.value = original.value
         cell.data_type = original.data_type
         return
-    location = '%s / Sheet「%s」%s' % (Path(request.source).name, sheet_name, original.coordinate)
-    if request.cross_sheet_values and _cross_sheet_targets(original.value, sheet_name):
-        if not isinstance(extracted, FormulaCell) or extracted.cached_value is None:
-            raise InputError('%s 没有可用的来源公式缓存。请在 Excel 重算并保存后重试。' % location)
-        _write_cached_value(cell, extracted)
-        _emit(logger, '  %s：异常记录内已按值拆分，使用上次保存的结果，可能是旧值。' % location)
-        return
-    try:
-        cell.value = _translate_preserved_formula(
-            original.value, sheet_name, sheet_name, None, row_mapping, retained)
-    except InputError as exc:
-        formula = original.value if isinstance(original.value, str) else getattr(
-            original.value, 'text', '[数据表公式]')
-        if is_basis_cell:
-            cell.comment = Comment('来源坐标 %s\n公式文本：%s\n%s' %
-                                   (original.coordinate, formula, exc), 'Excel Combiner')
-            _emit(logger, '  %s：空依据列保留为空，原公式文本写入批注。%s' % (location, exc))
-        else:
-            cell.value = formula
-            cell.data_type = 's'
-            _emit(logger, '  %s：异常记录内保留原公式文本，未执行。%s' % (location, exc))
+
+    # A snapshot cannot recalculate against compressed rows or omitted dependencies.
+    source_formula = original.value
+    if isinstance(source_formula, str):
+        formula = source_formula
+    else:
+        formula = getattr(source_formula, 'text', None) or str(dict(source_formula))
+    location = '%s / Sheet「%s」%s' % (source.name, sheet_name, original.coordinate)
+    if extracted.cached_value is None:
+        status = '缺少来源公式缓存，已留空。请在 Excel 重算并保存来源文件后重试。'
+        _emit(logger, '  %s：%s' % (location, status))
+    else:
+        status = '使用来源上次保存的结果，可能是旧值，报告内不会重新计算。'
+        if extracted.cached_value != '':
+            _write_cached_value(cell, extracted)
+    cell.comment = Comment('%s\n%s\n原公式：%s' % (location, status, formula), 'Excel Combiner')
 
 
-def _write_exception_report(source, filepath, exception_sheets, request, logger):
+def _write_exception_report(source, filepath, exception_sheets, logger):
     source_book = openpyxl.load_workbook(source) if source.suffix.lower() == '.xlsx' else None
-    report = source_book if request.retained_sheets else openpyxl.Workbook()
+    report = openpyxl.Workbook()
     try:
-        originals = {name: source_book[name] for name in exception_sheets} if source_book else {}
-        if request.retained_sheets:
-            _check_retained_dependencies(report, request.retained_sheets)
-            for name in list(report.sheetnames):
-                if name not in request.retained_sheets:
-                    report.remove(report[name])
-        else:
-            report.remove(report.active)
-        retained = {name.casefold() for name in request.retained_sheets}
+        report.remove(report.active)
+        if source_book is not None:
+            report.epoch = source_book.epoch
+            _emit(logger, '  异常记录中的公式使用来源上次保存的结果，可能是旧值且不会联动。'
+                          '原公式和缺缓存说明见单元格批注。')
         for sheet_name, (preview, records, rows) in exception_sheets.items():
             sheet = report.create_sheet(sheet_name)
             row_mapping = {number: number for number in range(1, preview.data_start_row)}
@@ -1039,7 +1029,7 @@ def _write_exception_report(source, filepath, exception_sheets, request, logger)
             while trace_title in preview.headers:
                 trace_title = '来源行号_%d' % number
                 number += 1
-            original_sheet = originals.get(sheet_name)
+            original_sheet = source_book[sheet_name] if source_book else None
             for source_row, destination_row in row_mapping.items():
                 for column, extracted in enumerate(rows[source_row - 1], 1):
                     cell = sheet.cell(destination_row, column)
@@ -1052,22 +1042,14 @@ def _write_exception_report(source, filepath, exception_sheets, request, logger)
                     if original.value is None:
                         continue
                     cell.number_format = original.number_format
-                    _write_exception_cell(
-                        cell, original, extracted, sheet_name, row_mapping, request, retained,
-                        source_row >= preview.data_start_row and column == preview.split_column,
-                        logger)
+                    _write_exception_cell(cell, original, extracted, source, sheet_name, logger)
                 if source_row >= preview.data_start_row:
                     sheet.cell(destination_row, trace_column, source_row)
             sheet.cell(preview.header_row, trace_column, trace_title)
-        if report.calculation is None:
-            report.calculation = CalcProperties()
-        report.calculation.calcMode = 'auto'
-        report.calculation.fullCalcOnLoad = True
-        report.calculation.forceFullCalc = True
         report.save(filepath)
     finally:
         report.close()
-        if source_book is not None and source_book is not report:
+        if source_book is not None:
             source_book.close()
 
 
@@ -1125,8 +1107,8 @@ def run_split(request: SplitRequest, logger=None) -> SplitRunResult:
             exception_file = None
             if groups.exception_sheets:
                 filename = EXCEPTION_STEM + '.xlsx'
-                _write_exception_report(source, temporary_dir / filename, groups.exception_sheets,
-                                        request, logger)
+                _write_exception_report(source, temporary_dir / filename,
+                                        groups.exception_sheets, logger)
                 _validate_output_workbook(temporary_dir / filename)
                 exception_file = output_dir / filename
                 names.append(filename)

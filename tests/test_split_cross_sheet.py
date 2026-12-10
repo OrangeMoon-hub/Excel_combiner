@@ -45,10 +45,10 @@ class SplitCrossSheetTests(unittest.TestCase):
             capture_output=True, text=True, encoding='utf-8', timeout=30,
         )
 
-    def add_caches(self, caches):
+    def add_caches(self, caches, sheet_number=1):
         with ZipFile(self.source) as original:
             parts = {name: original.read(name) for name in original.namelist()}
-        name = 'xl/worksheets/sheet1.xml'
+        name = 'xl/worksheets/sheet%d.xml' % sheet_number
         root = ElementTree.fromstring(parts[name])
         namespace = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
         for coordinate, (data_type, value) in caches.items():
@@ -172,24 +172,30 @@ class SplitCrossSheetTests(unittest.TestCase):
         self.assertEqual(book.sheetnames, ['明细'])
         self.assertEqual(tuple(cell.value for cell in book.active[3]), ('小', 5, 100, '=B3*3'))
 
-    def test_two_detail_sheets_share_one_retained_lookup_in_group_and_exception_book(self):
+    def test_two_detail_sheets_share_retained_lookup_in_groups_and_cache_in_report(self):
         self.detail.append([None, 7, "=B5*'查找 参数'!$B$2"])
         second = self.workbook.create_sheet('明细二')
         second.append(['组别', '数量', '计算'])
         second.append(['甲', 9, "=B2*'查找 参数'!$B$3"])
         second.append([None, 6, "=B3*'查找 参数'!$B$2"])
         self.workbook.save(self.source)
+        self.add_caches({'C5': ('n', 70)})
+        self.add_caches({'C3': ('n', 60)}, sheet_number=4)
 
         result = self.run_cli('--sheet', '明细二=组别', '--retain-sheet', '查找 参数',
                               '--keep-split-column')
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('正常明细: 4 行，异常明细: 2 行', result.stdout)
-        for filename, expected in (
-                ('甲.xlsx', "=B2*'查找 参数'!$B$3"),
-                ('异常记录_拆分依据为空.xlsx', "=B2*'查找 参数'!$B$2")):
-            book = openpyxl.load_workbook(self.output / filename)
-            self.addCleanup(book.close)
-            self.assertEqual(set(book.sheetnames), {'明细','明细二','查找 参数'})
-            self.assertEqual(book['明细二']['C2'].value, expected)
-            self.assertEqual(book['查找 参数']['B3'].value, 20)
+        group = openpyxl.load_workbook(self.output / '甲.xlsx')
+        self.addCleanup(group.close)
+        self.assertEqual(set(group.sheetnames), {'明细', '明细二', '查找 参数'})
+        self.assertEqual(group['明细二']['C2'].value, "=B2*'查找 参数'!$B$3")
+        self.assertEqual(group['查找 参数']['B3'].value, 20)
+
+        report = openpyxl.load_workbook(self.output / '异常记录_拆分依据为空.xlsx')
+        self.addCleanup(report.close)
+        self.assertEqual(report.sheetnames, ['明细', '明细二'])
+        self.assertEqual(report['明细']['C2'].value, 70)
+        self.assertEqual(report['明细二']['C2'].value, 60)
+        self.assertIn("=B3*'查找 参数'!$B$2", report['明细二']['C2'].comment.text)

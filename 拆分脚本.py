@@ -973,6 +973,8 @@ def main():
     info_lines.append(f'正常明细: {run_result.normal_rows} 行，异常明细: {run_result.exception_rows} 行')
     if run_result.exception_file:
         info_lines.append(f'异常记录: {run_result.exception_file.name}')
+        if filepath.lower().endswith('.xlsx'):
+            info_lines.append('异常页公式使用上次保存的结果，可能是旧值。原式和缺缓存说明见批注。')
     info_lines.append(f'输出目录: {os.path.basename(output_dir)}/')
     info_lines.append(f'日志文件: 拆分日志.txt')
 
