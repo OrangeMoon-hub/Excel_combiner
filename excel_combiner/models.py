@@ -23,13 +23,26 @@ class MergeRunResult:
 
 
 @dataclass(frozen=True)
+class RowLayout:
+    header_row: int = 1
+    data_start_row: Optional[int] = None
+
+
+@dataclass(frozen=True)
 class SplitRequest:
     source: Path
     output_dir: Path
     sheet_configs: Dict[str, str]
     rename_sheet: bool = False
+    row_layouts: Dict[str, RowLayout] = field(default_factory=dict)
+    retained_sheets: Sequence[str] = ()
+    cross_sheet_values: bool = False
+    keep_split_column: bool = False
 
 
 @dataclass
 class SplitRunResult:
     output_files: List[Path] = field(default_factory=list)
+    normal_rows: int = 0
+    exception_rows: int = 0
+    exception_file: Optional[Path] = None

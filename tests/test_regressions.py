@@ -40,7 +40,7 @@ split = load_script('excel_split', '拆分脚本.py')
 class VersionMetadataTests(unittest.TestCase):
     def test_release_version_is_synced_across_scripts_and_release_docs(self):
         version = merge.APP_VERSION
-        self.assertRegex(version, r'^\d+\.\d+$')
+        self.assertRegex(version, r'^\d+\.\d+(?:\.\d+)?$')
         self.assertEqual(split.APP_VERSION, version)
         self.assertEqual(package_version, version)
         self.assertTrue((ROOT / 'README.md').read_text(encoding='utf-8').startswith(
@@ -49,6 +49,8 @@ class VersionMetadataTests(unittest.TestCase):
                       (ROOT / 'PRD_Excel小表并大表工具.md').read_text(encoding='utf-8'))
         self.assertIn('## %s —' % version,
                       (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8'))
+        self.assertIn('v%s' % version, (ROOT / ('docs/prd/v%s.md' % version))
+                      .read_text(encoding='utf-8').splitlines()[0])
 
 
 class FileTestCase(unittest.TestCase):
@@ -138,10 +140,13 @@ class FileTestCase(unittest.TestCase):
 
     def merge_files(self, template, source, mapping):
         snapshot = merge._read_big_table(template)
-        ok, rows = merge.process_small_table(source, Path(source).name, snapshot, mapping)
+        state = merge._merge_core.MergeTaskState(
+            exceptions=merge._exceptions, cancelled_tables=merge._cancelled_tables)
+        ok, rows = merge.process_small_table(
+            source, Path(source).name, snapshot, mapping, state=state)
         self.assertTrue(ok)
         output = str(self.folder / 'output.xlsx')
-        merge.write_result_with_template(template, output, rows, snapshot)
+        merge.write_result_with_template(template, output, rows, snapshot, state=state)
         return self.read_workbook(output)
 
 
@@ -311,6 +316,104 @@ class TemplateWritingTests(FileTestCase):
         self.assertEqual(wb['人员']['B2'].value, 2)
         self.assertNotEqual(wb['人员']['B2'].data_type, 'f')
 
+    def test_gui_wrappers_preserve_auxiliary_formula_when_source_label_already_exists(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['表名', 'ID', 'Amount', None, '=SUM(C2:C9)'],
+                [None, None, None, None, 17],
+                [None, None, None, None, '=C2*2'],
+            ],
+        })
+        self.set_formula_cache(template, 'E1', 0)
+        source = self.workbook('source.xlsx', {
+            'Data': [['Amount', 'ID'], ['=2+3', 'new']],
+        })
+        self.set_formula_cache(source, 'A2', 5)
+        merge._add_source_column = True
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        sheet = result['Data']
+        self.assertEqual(tuple(cell.value for cell in sheet[1]),
+                         ('表名', 'ID', 'Amount', None, '=SUM(C2:C9)'))
+        self.assertEqual(tuple(cell.value for cell in sheet[2]), ('source', 'new', 5, None, 17))
+        self.assertEqual(sheet['C2'].data_type, 'n')
+        self.assertEqual(sheet['E3'].value, '=C2*2')
+
+    def test_template_blank_header_columns_keep_their_existing_positions(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['ID', None, 'Amount', None, None, '=SUM(C2:C9)'],
+                ['old-1', None, 10, 'old unnamed value'],
+                ['old-2', None, 20, 'old unnamed tail'],
+            ],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        sheet = result['Data']
+        self.assertEqual(sheet['C1'].value, 'Amount')
+        self.assertEqual(sheet['A2'].value, 'new')
+        self.assertEqual(sheet['C2'].value, 5)
+        self.assertIsNone(sheet['B2'].value)
+        self.assertIsNone(sheet['D2'].value)
+        self.assertIsNone(sheet['D3'].value)
+        self.assertEqual(sheet['F1'].value, '=SUM(C2:C9)')
+
+    def test_template_with_separated_body_formulas_or_constants_preserves_them(self):
+        for formula in ('=B2*2', 27):
+            with self.subTest(formula=formula):
+                template = self.workbook('template.xlsx', {
+                    'Data': [
+                        ['ID', 'Amount'],
+                        ['old-1', 10, None, formula],
+                        ['old-2', 20, None, 17],
+                    ],
+                })
+                source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+                result = self.merge_files(template, source, {'Data': 'Data'})
+                sheet = result['Data']
+                self.assertEqual(tuple(cell.value for cell in sheet[2][:2]), ('new', 5))
+                self.assertIsNone(sheet['A3'].value)
+                self.assertIsNone(sheet['B3'].value)
+                self.assertEqual(sheet['D2'].value, formula)
+                self.assertEqual(sheet['D3'].value, 17)
+
+    def test_template_table_defines_both_edges_of_old_data(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [
+                ['ID', 'Amount', None, 'Check'],
+                ['old-1', 10, None, '=B2*2'],
+                ['old-2', 20, None, 17],
+                ['outside the table', 31],
+            ],
+        })
+        workbook = openpyxl.load_workbook(template)
+        workbook['Data'].add_table(Table(displayName='Records', ref='A1:B3'))
+        workbook.save(template)
+        workbook.close()
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        sheet = result['Data']
+        self.assertEqual(tuple(cell.value for cell in sheet[2][:2]), ('new', 5))
+        self.assertEqual(tuple(cell.value for cell in sheet[3][:2]), (None, None))
+        self.assertEqual(tuple(cell.value for cell in sheet[4][:2]), ('outside the table', 31))
+        self.assertEqual(sheet['D1'].value, 'Check')
+        self.assertEqual(sheet['D2'].value, '=B2*2')
+        self.assertEqual(sheet['D3'].value, 17)
+        self.assertEqual(sheet.tables['Records'].ref, 'A1:B3')
+
+    def test_template_keeps_unmapped_isolated_constant_in_header_row(self):
+        template = self.workbook('template.xlsx', {
+            'Data': [['ID', 'Amount', None, 17]],
+        })
+        source = self.workbook('source.xlsx', {'Data': [['Amount', 'ID'], [5, 'new']]})
+
+        result = self.merge_files(template, source, {'Data': 'Data'})
+        self.assertEqual((result['Data']['D1'].value, result['Data']['D1'].data_type), (17, 'n'))
+        self.assertEqual(result['Data']['B2'].value, 5)
+
     def test_shorter_update_clears_old_tail_without_changing_source_or_styles(self):
         template = self.workbook('template.xlsx', {
             '人员': [['姓名', '状态'], ['张三', '旧'], ['李四', '旧'], ['王五', '旧']],
@@ -408,6 +511,48 @@ class DuplicateColumnTests(FileTestCase):
 
 
 class SplitGroupingTests(FileTestCase):
+    def test_gui_split_directory_uses_source_stem_and_avoids_existing_names(self):
+        source = self.folder / '月报.修订.xlsx'
+        first = self.folder / '月报.修订_拆分结果'
+        self.assertEqual(split._available_split_directory(source), first)
+        first.mkdir()
+        (first.with_name(first.name + '_2')).write_text('已有文件', encoding='utf-8')
+        self.assertEqual(split._available_split_directory(source),
+                         first.with_name(first.name + '_3'))
+        self.assertEqual(split._available_split_directory(self.folder / '另一张.csv'),
+                         self.folder / '另一张_拆分结果')
+
+    def test_gui_split_finishes_with_strict_gbk_stdout(self):
+        source = Path(self.workbook('source.xlsx', {
+            '数据': [['组别', '编号'], ['甲🧪', '001']],
+        }))
+        original = source.read_bytes()
+        output = self.folder / 'source_拆分结果' / '甲🧪.xlsx'
+        encoded = io.BytesIO()
+        with io.TextIOWrapper(encoded, encoding='gbk', errors='strict') as stdout:
+            with redirect_stdout(stdout), patch.object(split.os, 'getcwd', return_value=str(self.folder)), \
+                    patch.object(split.tk, 'Tk') as root, \
+                    patch.object(split, '_select_file_dialog', return_value=source.name), \
+                    patch.object(split, '_configure_split_dialog',
+                                 return_value=({'数据': '组别'}, False, {}, (), False, False)), \
+                    patch.object(split.messagebox, 'showinfo') as completed, \
+                    patch.object(split.messagebox, 'showerror') as failed:
+                root.return_value.winfo_screenwidth.return_value = 800
+                root.return_value.winfo_screenheight.return_value = 600
+                split.main()
+            stdout.flush()
+            console = encoded.getvalue().decode('gbk')
+            self.assertIn('共生成 1 个文件', console)
+            self.assertIn(r'\u2705', console)
+        completed.assert_called_once()
+        self.assertEqual(completed.call_args[0][0], '拆分完成')
+        failed.assert_not_called()
+        root.return_value.destroy.assert_called_once()
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(self.read_workbook(output)['数据']['A2'].value, '001')
+        log_text = (self.folder / '拆分日志.txt').read_text(encoding='utf-8')
+        self.assertIn('✅ 甲🧪.xlsx', log_text)
+
     def test_run_split_preserves_cell_formats_table_chart_and_freeze_panes(self):
         source = Path(self.workbook('styled-source.xlsx', {
             '人员': [
